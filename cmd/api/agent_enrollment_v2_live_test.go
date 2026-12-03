@@ -29,9 +29,8 @@ func resetAgentEnrollLimits(t *testing.T) {
 	defer func() { _ = rc.Close() }()
 	ctx := t.Context()
 	for _, pat := range []string{"*agent:enroll*", "*agent:key-rotation*", "*agent-*-audit*"} {
-		iter := rc.Scan(ctx, 0, pat, 100).Iterator()
-		for iter.Next(ctx) {
-			_ = rc.Del(ctx, iter.Val()).Err()
+		for key := range rc.Scan(ctx, 0, pat, 100).Iterator().Vals(ctx) {
+			_ = rc.Del(ctx, key).Err()
 		}
 	}
 }

@@ -41,9 +41,8 @@ func resetGatewayEnrollLimit(t *testing.T) {
 	rc := redis.NewClient(opt)
 	defer func() { _ = rc.Close() }()
 	ctx := t.Context()
-	iter := rc.Scan(ctx, 0, "*gateway*", 100).Iterator()
-	for iter.Next(ctx) {
-		_ = rc.Del(ctx, iter.Val()).Err()
+	for key := range rc.Scan(ctx, 0, "*gateway*", 100).Iterator().Vals(ctx) {
+		_ = rc.Del(ctx, key).Err()
 	}
 }
 
