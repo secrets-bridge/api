@@ -321,13 +321,13 @@ func TestRevoke_InvalidatesCache(t *testing.T) {
 func scanCacheKey(t *testing.T, rdb *runtime.Client, pattern string) int {
 	t.Helper()
 	seen := map[string]struct{}{}
-	iter := rdb.Raw().Scan(t.Context(), 0, pattern, 500).Iterator()
-	for iter.Next(t.Context()) {
+	it := rdb.Raw().Scan(t.Context(), 0, pattern, 500).Iterator()
+	for key := range it.Vals(t.Context()) {
 		// A full SCAN may return a key twice if the keyspace resizes
 		// mid-scan, so count distinct keys.
-		seen[iter.Val()] = struct{}{}
+		seen[key] = struct{}{}
 	}
-	if err := iter.Err(); err != nil {
+	if err := it.Err(); err != nil {
 		t.Fatalf("Scan %q: %v", pattern, err)
 	}
 	return len(seen)

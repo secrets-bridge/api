@@ -194,10 +194,9 @@ func deleteRedisNamespace(t *testing.T, redisURL, ns string) {
 		return
 	}
 	defer func() { _ = c.Close() }()
-	iter := c.Raw().Scan(ctx, 0, ns+":*", 200).Iterator()
 	var keys []string
-	for iter.Next(ctx) {
-		keys = append(keys, iter.Val())
+	for key := range c.Raw().Scan(ctx, 0, ns+":*", 200).Iterator().Vals(ctx) {
+		keys = append(keys, key)
 	}
 	if len(keys) > 0 {
 		_ = c.Raw().Del(ctx, keys...).Err()
