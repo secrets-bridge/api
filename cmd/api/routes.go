@@ -33,6 +33,10 @@ var publicV1Paths = map[string]bool{
 	"/api/v1/auth/providers":           true,
 	"/api/v1/auth/sso/google/start":    true,
 	"/api/v1/auth/sso/google/callback": true,
+	// Link a phone (api#353): the phone has no session yet. Claim needs
+	// the one-time code, collect the poll token from the claim.
+	"/api/v1/auth/device/claim":   true,
+	"/api/v1/auth/device/collect": true,
 }
 
 // sessionExemptPrefixes are the /api/v1 subtrees the session gate lets

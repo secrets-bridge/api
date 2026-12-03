@@ -182,6 +182,25 @@ var ErrSessionInvalid = errors.New("services: session invalid")
 // returned plaintext exactly once — callers must put it in the
 // Set-Cookie response immediately and forget it.
 func (s *SessionService) Issue(ctx context.Context, userID uuid.UUID, ip, userAgent string) (*IssuedSession, error) {
+	return s.issue(ctx, userID, ip, userAgent, s.policy.IdleTTL, s.policy.AbsoluteTTL)
+}
+
+// IssueForDevice creates the session a linked phone holds (api#353).
+// It has its own lifetime, and its idle expiry equals its absolute
+// expiry: Validate never shortens an idle window longer than IdleTTL.
+func (s *SessionService) IssueForDevice(ctx context.Context, userID uuid.UUID, ip, userAgent string, lifetime time.Duration) (*IssuedSession, error) {
+	return s.issue(ctx, userID, ip, userAgent, lifetime, lifetime)
+}
+
+// RevokeByID ends one session by id, for removing a linked device.
+func (s *SessionService) RevokeByID(ctx context.Context, sessionID uuid.UUID) error {
+	if err := s.sessions.Revoke(ctx, sessionID, time.Now().UTC()); err != nil {
+		return fmt.Errorf("services: revoke session: %w", err)
+	}
+	return nil
+}
+
+func (s *SessionService) issue(ctx context.Context, userID uuid.UUID, ip, userAgent string, idle, absolute time.Duration) (*IssuedSession, error) {
 	cookie, hash, err := newSessionToken()
 	if err != nil {
 		return nil, fmt.Errorf("services: mint session token: %w", err)
@@ -190,8 +209,8 @@ func (s *SessionService) Issue(ctx context.Context, userID uuid.UUID, ip, userAg
 	row := &storage.Session{
 		UserID:        userID,
 		TokenHash:     hash,
-		ExpiresAt:     now.Add(s.policy.AbsoluteTTL),
-		IdleExpiresAt: now.Add(s.policy.IdleTTL),
+		ExpiresAt:     now.Add(absolute),
+		IdleExpiresAt: now.Add(idle),
 		IP:            ip,
 		UserAgent:     userAgent,
 	}
@@ -269,6 +288,11 @@ func (s *SessionService) Validate(ctx context.Context, cookieValue string) (*sto
 	// Don't let the idle TTL slide past the absolute lifetime.
 	if newIdle.After(session.ExpiresAt) {
 		newIdle = session.ExpiresAt
+	}
+	// A linked phone's session (api#353) carries an idle window longer
+	// than IdleTTL; sliding would cut it short, so leave it alone.
+	if session.IdleExpiresAt.After(newIdle) {
+		return session, nil
 	}
 	if err := s.sessions.TouchIdleExpiry(ctx, session.ID, newIdle); err != nil {
 		// Best-effort: the validation already succeeded; a Postgres

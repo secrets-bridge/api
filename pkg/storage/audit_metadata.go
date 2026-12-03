@@ -66,7 +66,7 @@ var auditMetaKeys = map[string]auditMetaKind{
 	// ids
 	"aaguid": metaID, "agent_id": metaID, "attempted_environment_id": metaID, "attempted_project_id": metaID,
 	"attempted_team_id": metaID, "attempted_workflow_id": metaID, "binding_id": metaID, "connection_id": metaID,
-	"default_role_id": metaID, "enrollment_token_id": metaID, "environment_id": metaID,
+	"default_role_id": metaID, "device_id": metaID, "enrollment_token_id": metaID, "pairing_id": metaID, "environment_id": metaID,
 	"filled_by": metaID, "job_id": metaID, "kms_key_id": metaID, "new_parent_team_id": metaID,
 	"observation_id": metaID, "old_parent_team_id": metaID, "parent_team_id": metaID,
 	"parent_team_id_after": metaID, "parent_team_id_before": metaID, "policy_rule_id": metaID,
@@ -81,7 +81,7 @@ var auditMetaKeys = map[string]auditMetaKind{
 	"attempted_action": metaToken, "decision": metaToken, "env_kind": metaToken, "environment_kind": metaToken,
 	"error_kind": metaToken, "expected_provider_type": metaToken, "factor": metaToken, "job_status": metaToken,
 	"job_type": metaToken, "kind": metaToken, "kind_after": metaToken, "kind_before": metaToken,
-	"path": metaToken, "phase": metaToken, "prior_lane": metaToken, "provider_type": metaToken,
+	"path": metaToken, "phase": metaToken, "platform": metaToken, "prior_lane": metaToken, "provider_type": metaToken,
 	"public_key_algorithm": metaToken, "purpose": metaToken, "refusal_reason": metaToken,
 	"request_type": metaToken, "scope": metaToken,
 	"severity": metaToken, "state": metaToken, "status": metaToken, "sweeper": metaToken, "target": metaToken,

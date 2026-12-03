@@ -1,0 +1,4 @@
+BEGIN;
+DROP TABLE IF EXISTS user_devices;
+DROP TABLE IF EXISTS device_pairings;
+COMMIT;

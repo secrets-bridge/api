@@ -1090,6 +1090,31 @@ func newApp(cfg Config, logger *slog.Logger, pool *storage.Pool, rdb *runtime.Cl
 		logger:     logger,
 	})
 
+	// Link a phone from the console (api#353). Starting and confirming a
+	// link need a fresh second factor; the phone's two calls are public,
+	// carry the one-time code or poll token, and are rate limited per IP.
+	deviceLinkH := handlers.NewDeviceLinks(
+		services.NewDeviceLinkService(storage.NewDeviceLinks(pool), sessionSvc, auditRepo),
+		ssoSvc, cookieMode)
+	v1.Post("/users/me/devices/pairings", requireMFA, deviceLinkH.Start)
+	v1.Get("/users/me/devices/pairings/:id", deviceLinkH.Get)
+	v1.Post("/users/me/devices/pairings/:id/confirm", requireMFA, deviceLinkH.Confirm)
+	v1.Delete("/users/me/devices/pairings/:id", deviceLinkH.Cancel)
+	v1.Get("/users/me/devices", deviceLinkH.List)
+	v1.Delete("/users/me/devices/:id", deviceLinkH.Remove)
+	v1.Post("/auth/device/claim",
+		middleware.RateLimit(rdb, logger, middleware.RateLimitConfig{
+			Name: "auth:device-claim", Bucket: middleware.ByIP(),
+			Limit: 10, Window: 60 * time.Second,
+		}),
+		deviceLinkH.Claim)
+	v1.Post("/auth/device/collect",
+		middleware.RateLimit(rdb, logger, middleware.RateLimitConfig{
+			Name: "auth:device-collect", Bucket: middleware.ByIP(),
+			Limit: 90, Window: 60 * time.Second,
+		}),
+		deviceLinkH.Collect)
+
 	v1.Post("/environments", auth.Require(auth.PermTeamEdit, rbacResolver), tenancyH.CreateEnvironment)
 	v1.Get("/environments", tenancyH.ListEnvironments)
 	v1.Get("/environments/:id", tenancyH.GetEnvironment)
