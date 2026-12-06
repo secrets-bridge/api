@@ -1428,7 +1428,7 @@ func newApp(cfg Config, logger *slog.Logger, pool *storage.Pool, rdb *runtime.Cl
 	// as denied with an error kind and path ids only. It runs before the
 	// permission and step-up guards so it sees their refusals too.
 	denied := func(action string, ids handlers.GatewayDenyPathIDs) fiber.Handler {
-		return handlers.AuditGatewayDenied(auditRepo, action, ids)
+		return handlers.AuditGatewayDenied(auditRepo, rdb, action, ids)
 	}
 	v1.Post("/admin/gateways", gatewayMint, requireMFA, gatewaysH.AdminCreate)
 	v1.Get("/admin/gateways", gatewayList, gatewaysH.AdminList)
