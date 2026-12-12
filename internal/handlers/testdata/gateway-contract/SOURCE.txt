@@ -7,3 +7,7 @@ directory internal/contract/testdata/examples.
 Copied unchanged. Refresh this copy, and this file, when the contract
 examples change; the api tests in internal/handlers and cmd/api check
 every example against the api decoders and response types.
+
+The four gateway-heartbeat/*transport* examples come from the same
+directory on secrets-bridge/gateway branch feat/pq-tls (gateway#40,
+post-quantum TLS reporting, skills#125), added with api#359.

@@ -152,6 +152,9 @@ type GatewayReplica struct {
 	ConnectorHealth []GatewayConnectorHealth
 	FirstSeenAt     time.Time
 	LastSeenAt      time.Time
+	// Transport is the replica's last reported TLS to the control plane
+	// (api#359); nil when it never reported one.
+	Transport *Transport
 }
 
 // GatewayTarget is one advertised target of a connector. Namespace and
@@ -312,14 +315,22 @@ type GatewayHeartbeat struct {
 	Contract2 bool
 	// LeaseTTL is the discovery lease TTL setting.
 	LeaseTTL time.Duration
+	// TransportTLSVersion and TransportKeyExchange are the normalised
+	// TLS the replica reported (api#359); both "" when it reported none,
+	// which keeps the stored values.
+	TransportTLSVersion  string
+	TransportKeyExchange string
 }
 
 // GatewayHeartbeatOutcome is what RecordHeartbeat found.
 type GatewayHeartbeatOutcome struct {
 	NewReplica        bool
 	PrevReplicaStatus string
-	CatalogVersion    string
-	MaxReplicas       int
+	// PrevTransportKeyExchange is the key exchange the replica had
+	// reported before this heartbeat, "" when none (api#359).
+	PrevTransportKeyExchange string
+	CatalogVersion           string
+	MaxReplicas              int
 	// Discovery is set when the heartbeat is answered as contract 2.
 	Discovery *GatewayDiscoveryHeartbeat
 	// OverPrivileged lists the approved connectors this heartbeat latched
@@ -761,8 +772,8 @@ func (r *Gateways) RecordHeartbeat(ctx context.Context, hb GatewayHeartbeat, at,
 		return nil, ErrGatewayNotLive
 	}
 
-	err = tx.QueryRow(ctx, `SELECT status FROM gateway_replicas WHERE gateway_id = $1 AND replica_id = $2`,
-		hb.GatewayID, hb.ReplicaID).Scan(&out.PrevReplicaStatus)
+	err = tx.QueryRow(ctx, `SELECT status, COALESCE(transport_key_exchange, '') FROM gateway_replicas WHERE gateway_id = $1 AND replica_id = $2`,
+		hb.GatewayID, hb.ReplicaID).Scan(&out.PrevReplicaStatus, &out.PrevTransportKeyExchange)
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		out.NewReplica = true
@@ -779,13 +790,19 @@ func (r *Gateways) RecordHeartbeat(ctx context.Context, hb GatewayHeartbeat, at,
 	}
 
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO gateway_replicas (gateway_id, replica_id, gateway_version, status, in_flight, catalog_version, connector_health, first_seen_at, last_seen_at)
-		VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), $7, $8, $8)
+		INSERT INTO gateway_replicas (gateway_id, replica_id, gateway_version, status, in_flight, catalog_version, connector_health, first_seen_at, last_seen_at,
+			transport_tls_version, transport_key_exchange, transport_reported_at)
+		VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), $7, $8, $8,
+			NULLIF($9::text, ''), NULLIF($10::text, ''), CASE WHEN $10::text = '' THEN NULL ELSE $8::timestamptz END)
 		ON CONFLICT (gateway_id, replica_id) DO UPDATE SET
 			gateway_version = EXCLUDED.gateway_version, status = EXCLUDED.status,
 			in_flight = EXCLUDED.in_flight, catalog_version = EXCLUDED.catalog_version,
-			connector_health = EXCLUDED.connector_health, last_seen_at = EXCLUDED.last_seen_at`,
-		hb.GatewayID, hb.ReplicaID, hb.GatewayVersion, hb.Status, hb.InFlight, hb.CatalogVersion, health, at); err != nil {
+			connector_health = EXCLUDED.connector_health, last_seen_at = EXCLUDED.last_seen_at,
+			transport_tls_version = COALESCE(EXCLUDED.transport_tls_version, gateway_replicas.transport_tls_version),
+			transport_key_exchange = COALESCE(EXCLUDED.transport_key_exchange, gateway_replicas.transport_key_exchange),
+			transport_reported_at = COALESCE(EXCLUDED.transport_reported_at, gateway_replicas.transport_reported_at)`,
+		hb.GatewayID, hb.ReplicaID, hb.GatewayVersion, hb.Status, hb.InFlight, hb.CatalogVersion, health, at,
+		hb.TransportTLSVersion, hb.TransportKeyExchange); err != nil {
 		return nil, fmt.Errorf("storage: upsert gateway replica: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `
@@ -812,7 +829,8 @@ func (r *Gateways) RecordHeartbeat(ctx context.Context, hb GatewayHeartbeat, at,
 func (r *Gateways) ListReplicas(ctx context.Context, gatewayID uuid.UUID) ([]*GatewayReplica, error) {
 	rows, err := r.pool.Query(ctx, `
 		SELECT gateway_id, replica_id, COALESCE(gateway_version, ''), status, in_flight,
-		       COALESCE(catalog_version, ''), connector_health, first_seen_at, last_seen_at
+		       COALESCE(catalog_version, ''), connector_health, first_seen_at, last_seen_at,
+		       transport_tls_version, transport_key_exchange, transport_reported_at
 		FROM gateway_replicas WHERE gateway_id = $1 ORDER BY last_seen_at DESC, replica_id`, gatewayID)
 	if err != nil {
 		return nil, fmt.Errorf("storage: list gateway replicas: %w", err)
@@ -822,9 +840,15 @@ func (r *Gateways) ListReplicas(ctx context.Context, gatewayID uuid.UUID) ([]*Ga
 	for rows.Next() {
 		var rp GatewayReplica
 		var health []byte
+		var tlsVersion, keyExchange *string
+		var reportedAt *time.Time
 		if err := rows.Scan(&rp.GatewayID, &rp.ReplicaID, &rp.GatewayVersion, &rp.Status, &rp.InFlight,
-			&rp.CatalogVersion, &health, &rp.FirstSeenAt, &rp.LastSeenAt); err != nil {
+			&rp.CatalogVersion, &health, &rp.FirstSeenAt, &rp.LastSeenAt,
+			&tlsVersion, &keyExchange, &reportedAt); err != nil {
 			return nil, fmt.Errorf("storage: scan gateway replica: %w", err)
+		}
+		if reportedAt != nil {
+			rp.Transport = &Transport{TLSVersion: derefTransport(tlsVersion), KeyExchange: derefTransport(keyExchange), ReportedAt: *reportedAt}
 		}
 		if err := json.Unmarshal(health, &rp.ConnectorHealth); err != nil || rp.ConnectorHealth == nil {
 			rp.ConnectorHealth = []GatewayConnectorHealth{}

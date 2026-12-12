@@ -5,6 +5,7 @@ package services
 
 import (
 	"context"
+	"log/slog"
 	"time"
 
 	"github.com/google/uuid"
@@ -20,6 +21,16 @@ type HeartbeatInput struct {
 	AgentVersion string
 	LastStatus   string
 	Capabilities []string
+	// Transport is the TLS the agent negotiated with the control plane
+	// (api#359). Nil when the heartbeat carried none.
+	Transport *TransportInput
+}
+
+// TransportInput is a reported TLS version and key-exchange group, as
+// sent. RecordHeartbeat normalises it onto the closed sets.
+type TransportInput struct {
+	TLSVersion  string
+	KeyExchange string
 }
 
 // RecordHeartbeat authenticates the agent (belt-and-suspenders over the
@@ -46,6 +57,9 @@ func (s *AgentService) RecordHeartbeat(ctx context.Context, id uuid.UUID, agentS
 	if err := s.agents.RecordHeartbeat(ctx, id, now, ver, st, caps); err != nil {
 		return err
 	}
+	if in.Transport != nil {
+		s.recordTransport(ctx, id, *in.Transport, now)
+	}
 
 	if s.rdb != nil {
 		key := s.rdb.Key(cacheKindLastSeen, id.String())
@@ -63,4 +77,36 @@ func (s *AgentService) ListAgents(ctx context.Context, f storage.AgentAdminFilte
 // GetAgent returns one agent's admin projection. ErrNotFound when missing.
 func (s *AgentService) GetAgent(ctx context.Context, id uuid.UUID) (*storage.AgentAdminRow, error) {
 	return s.agents.GetAdmin(ctx, id)
+}
+
+// recordTransport stores the agent's reported transport. It is
+// best-effort: the heartbeat itself is already recorded, and a failure
+// here only leaves the console showing the previous report. A change
+// from a post-quantum group to a classical one writes one
+// agent.transport.downgraded audit row (for example a TLS-intercepting
+// proxy put in front of the agent).
+func (s *AgentService) recordTransport(ctx context.Context, id uuid.UUID, in TransportInput, at time.Time) {
+	tlsVersion, keyExchange := storage.NormalizeTransport(in.TLSVersion, in.KeyExchange)
+	before, err := s.agents.RecordTransport(ctx, id, tlsVersion, keyExchange, at)
+	if err != nil {
+		slog.WarnContext(ctx, "agent transport not recorded", "agent_id", id.String(), "err", err)
+		return
+	}
+	if !storage.IsTransportDowngrade(before, keyExchange) {
+		return
+	}
+	if aerr := s.audit.Append(ctx, &storage.AuditEvent{
+		Actor:    "agent:" + id.String(),
+		Action:   "agent.transport.downgraded",
+		Resource: "agent:" + id.String(),
+		Status:   storage.AuditStatusFailure,
+		Metadata: map[string]any{
+			"agent_id":              id.String(),
+			"tls_version":           tlsVersion,
+			"key_exchange":          keyExchange,
+			"previous_key_exchange": before,
+		},
+	}); aerr != nil {
+		slog.WarnContext(ctx, "audit append failed", "action", "agent.transport.downgraded", "err", aerr)
+	}
 }

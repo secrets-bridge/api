@@ -46,6 +46,12 @@ var (
 	gatewayUUIDRe         = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	gatewayNameRe         = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 	gatewayClusterNameRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	// api#359: the heartbeat transport fields are tokens (the gateway
+	// schema), not a closed enum, so a newer gateway can name a group
+	// this control plane doesn't know; NormalizeTransport stores that as
+	// "unknown". Anything that isn't a token is refused.
+	gatewayTLSVersionRe  = regexp.MustCompile(`^[0-9a-z.]{1,8}$`)
+	gatewayKeyExchangeRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
 	gatewaySHA256Re       = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 	// gatewayDiscoveredShapeRe is the discovered target id shape. A
 	// static target may not use it, so the two id spaces never collide
@@ -106,6 +112,9 @@ type GatewayHeartbeatInput struct {
 	// BoundTargetsVersion is contract 2 (api#308). Nil when absent; its
 	// presence makes the heartbeat contract 2 shaped.
 	BoundTargetsVersion *string
+	// Transport is the TLS the replica negotiated with the control plane
+	// (api#359). Nil when the heartbeat carried none.
+	Transport *TransportInput
 }
 
 // GatewayHeartbeatConnector is one connector of an E2 body. The pointer
@@ -186,6 +195,9 @@ func (in GatewayHeartbeatInput) health() []storage.GatewayConnectorHealth {
 }
 
 func (in GatewayHeartbeatInput) validate() (uuid.UUID, error) {
+	if t := in.Transport; t != nil && (!gatewayTLSVersionRe.MatchString(t.TLSVersion) || !gatewayKeyExchangeRe.MatchString(t.KeyExchange)) {
+		return uuid.Nil, gatewayInvalid("transport")
+	}
 	if !gatewayUUIDRe.MatchString(in.ReplicaID) {
 		return uuid.Nil, gatewayInvalid("replica_id")
 	}
