@@ -369,39 +369,10 @@ func (s *AgentService) claimRejectAuditSlot(ctx context.Context, kind, subject, 
 // waits in Redis for the next row of its slot.
 const rejectAuditSuppressedTTL = 7 * 24 * time.Hour
 
-// claimCountedRejectAuditSlot is claimRejectAuditSlot that also counts
-// what the slot folds: a rejection that loses the slot increments a
-// counter beside it, and the next one that wins the slot takes the
-// counter (GETDEL) and returns it, so the row it writes says how many
-// events it stands for since the previous row. On any Redis error it
-// returns (true, 0), like claimRejectAuditSlot.
+// claimCountedRejectAuditSlot is ClaimCountedRejectAuditSlot on this
+// service's Redis client.
 func (s *AgentService) claimCountedRejectAuditSlot(ctx context.Context, kind, subject, reason string) (bool, int64) {
-	if s.rdb == nil {
-		return true, 0
-	}
-	key := s.rdb.Key(kind, subject+":"+reason)
-	cctx, cancel := withCacheDeadline(ctx)
-	defer cancel()
-	ok, err := s.rdb.Raw().SetNX(cctx, key, "1", rejectAuditWindow).Result()
-	_ = countTimeout(err)
-	if err != nil {
-		return true, 0
-	}
-	counter := key + ":suppressed"
-	if !ok {
-		pipe := s.rdb.Raw().TxPipeline()
-		pipe.Incr(cctx, counter)
-		pipe.Expire(cctx, counter, rejectAuditSuppressedTTL)
-		_, err := pipe.Exec(cctx)
-		_ = countTimeout(err)
-		return false, 0
-	}
-	n, err := s.rdb.Raw().GetDel(cctx, counter).Int64()
-	_ = countTimeout(err)
-	if err != nil {
-		return true, 0
-	}
-	return true, n
+	return ClaimCountedRejectAuditSlot(ctx, s.rdb, kind, subject, reason)
 }
 
 // Heartbeat authenticates the agent and bumps last_seen_at. Best-effort

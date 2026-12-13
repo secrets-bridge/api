@@ -4,11 +4,14 @@ import (
 	"errors"
 	"log/slog"
 	"regexp"
+	"time"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/google/uuid"
 
 	"github.com/secrets-bridge/api/internal/auth"
+	"github.com/secrets-bridge/api/internal/services"
+	"github.com/secrets-bridge/api/pkg/runtime"
 	"github.com/secrets-bridge/api/pkg/storage"
 )
 
@@ -26,6 +29,13 @@ import (
 // connector_id, binding_id), each parsed as a UUID. Nothing from the
 // body is read, so a target id, a namespace, a name or a secret
 // reference the caller is not allowed to see never reaches the row.
+//
+// Rows are folded (skills#113): a signed-in caller with no Gateway grant
+// could otherwise append one row per request to the append-only table.
+// Each (actor, action, error_kind) gets one row per
+// services.RejectAuditWindow; the denials it folds are counted, and the
+// next row for that slot carries them as suppressed_count. Without
+// Redis, or when Redis fails, every refusal is written.
 
 // gatewayDenyErrorKindRe is a closed machine code, as the handlers
 // answer them.
@@ -35,9 +45,13 @@ var gatewayDenyErrorKindRe = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 // key.
 type GatewayDenyPathIDs map[string]string
 
+// gatewayDenyAuditKind is the runtime key kind of the rollup slots.
+const gatewayDenyAuditKind = "gateway-deny-audit"
+
 // AuditGatewayDenied returns the middleware for action. ids names the
-// UUID route parameters to record.
-func AuditGatewayDenied(repo storage.AuditEventRepository, action string, ids GatewayDenyPathIDs) fiber.Handler {
+// UUID route parameters to record. rdb holds the rollup slots and may be
+// nil (no folding).
+func AuditGatewayDenied(repo storage.AuditEventRepository, rdb *runtime.Client, action string, ids GatewayDenyPathIDs) fiber.Handler {
 	return func(c fiber.Ctx) error {
 		err := c.Next()
 		status := c.Response().StatusCode()
@@ -51,7 +65,19 @@ func AuditGatewayDenied(repo storage.AuditEventRepository, action string, ids Ga
 		if repo == nil || status < 400 || status > 499 {
 			return err
 		}
-		meta := map[string]any{"error_kind": gatewayDenyErrorKind(status, msg)}
+		kind := gatewayDenyErrorKind(status, msg)
+		actor := auth.AuditActor(c.Context())
+		ok, suppressed := services.ClaimCountedRejectAuditSlot(c.Context(), rdb, gatewayDenyAuditKind, actor, action+":"+kind)
+		if !ok {
+			return err
+		}
+		meta := map[string]any{
+			"error_kind":            kind,
+			"rollup_window_seconds": int(services.RejectAuditWindow / time.Second),
+		}
+		if suppressed > 0 {
+			meta["suppressed_count"] = suppressed
+		}
 		resource := "gateway"
 		for param, key := range ids {
 			if id, perr := uuid.Parse(c.Params(param)); perr == nil {
@@ -62,7 +88,7 @@ func AuditGatewayDenied(repo storage.AuditEventRepository, action string, ids Ga
 			}
 		}
 		evt := &storage.AuditEvent{
-			Actor: auth.AuditActor(c.Context()), Action: action, Resource: resource,
+			Actor: actor, Action: action, Resource: resource,
 			Status: storage.AuditStatusDenied, CorrelationID: uuid.New(), Metadata: meta,
 		}
 		if aerr := repo.Append(c.Context(), evt); aerr != nil {

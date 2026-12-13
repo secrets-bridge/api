@@ -1,4 +1,4 @@
--- 0052: Link a phone from the console (api#353).
+-- 0053: Link a phone from the console (api#353).
 --
 --   * device_pairings: one "Link a phone" attempt. The console shows a
 --     one-time code (stored as its SHA-256, 2 minutes, single use). The

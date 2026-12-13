@@ -663,12 +663,16 @@ func (s *GatewayService) Heartbeat(ctx context.Context, gatewayID uuid.UUID, in 
 	connectors := in.health()
 	answer2 := in.listsContract(gatewayContractV2)
 	now := s.now().UTC()
-	out, err := s.store.RecordHeartbeat(ctx, storage.GatewayHeartbeat{
+	hb := storage.GatewayHeartbeat{
 		GatewayID: gatewayID, ReplicaID: replicaID, GatewayVersion: in.GatewayVersion,
 		ContractVersions: in.ContractVersions, Status: in.Status, InFlight: in.InFlight,
 		CatalogVersion: in.CatalogVersion, Connectors: connectors,
 		AnswerContract2: answer2, Contract2: in.contract2Shaped(), LeaseTTL: s.discoveryLeaseTTL,
-	}, now, now.Add(-GatewayReplicaWindow))
+	}
+	if in.Transport != nil {
+		hb.TransportTLSVersion, hb.TransportKeyExchange = storage.NormalizeTransport(in.Transport.TLSVersion, in.Transport.KeyExchange)
+	}
+	out, err := s.store.RecordHeartbeat(ctx, hb, now, now.Add(-GatewayReplicaWindow))
 	switch {
 	case errors.Is(err, storage.ErrGatewayReplicaLimit):
 		if s.claimRejectSlot(ctx, cacheKindGatewayReplicaLimt, gatewayID.String(), "replica_limit") {
@@ -689,6 +693,19 @@ func (s *GatewayService) Heartbeat(ctx context.Context, gatewayID uuid.UUID, in 
 		return nil, err
 	}
 	s.auditOverPrivilegedLatch(ctx, gatewayID, replicaID, out.OverPrivileged)
+	if hb.TransportKeyExchange != "" && storage.IsTransportDowngrade(out.PrevTransportKeyExchange, hb.TransportKeyExchange) {
+		// api#359: a replica that had negotiated a post-quantum group
+		// now reports a classical one. Display only, never a refusal.
+		s.appendAudit(ctx, &storage.AuditEvent{
+			Actor: gatewayActor(gatewayID), Action: "gateway.transport.downgraded", Resource: gatewayActor(gatewayID),
+			Status: storage.AuditStatusFailure,
+			Metadata: map[string]any{
+				"gateway_id": gatewayID.String(), "replica_id": replicaID.String(),
+				"tls_version": hb.TransportTLSVersion, "key_exchange": hb.TransportKeyExchange,
+				"previous_key_exchange": out.PrevTransportKeyExchange,
+			},
+		})
+	}
 	if in.Status == "over_privileged" && out.PrevReplicaStatus != "over_privileged" {
 		s.appendAudit(ctx, &storage.AuditEvent{
 			Actor: gatewayActor(gatewayID), Action: "gateway.over_privileged", Resource: gatewayActor(gatewayID),

@@ -92,6 +92,12 @@ type AgentRepository interface {
 	// column unchanged. No-op on revoked agents. (api#179)
 	RecordHeartbeat(ctx context.Context, id uuid.UUID, at time.Time, agentVersion, lastStatus *string, capabilities *[]string) error
 
+	// RecordTransport stores the TLS version and key exchange the agent
+	// reported (api#359; values already normalised) and returns the key
+	// exchange stored before, "" when none. ErrNotFound for a missing or
+	// revoked agent.
+	RecordTransport(ctx context.Context, id uuid.UUID, tlsVersion, keyExchange string, at time.Time) (string, error)
+
 	// Revoke sets status=revoked + revoked_at + revoked_by (api#179) and,
 	// in the same statement, revokes any open key rotation token and
 	// invalidates its challenges (skills#116).
@@ -318,6 +324,34 @@ func (r *Agents) RecordHeartbeat(ctx context.Context, id uuid.UUID, at time.Time
 		return ErrNotFound
 	}
 	return nil
+}
+
+// RecordTransport stores the reported transport and returns the key
+// exchange stored before it. The CTE reads the row as it was before the
+// UPDATE, under the row lock, so two heartbeats can't both see the same
+// previous value.
+func (r *Agents) RecordTransport(ctx context.Context, id uuid.UUID, tlsVersion, keyExchange string, at time.Time) (string, error) {
+	const q = `
+		WITH prev AS (
+			SELECT transport_key_exchange FROM agents
+			WHERE  id = $1 AND status != 'revoked'
+			FOR UPDATE
+		)
+		UPDATE agents a
+		SET    transport_tls_version  = $2,
+		       transport_key_exchange = $3,
+		       transport_reported_at  = $4
+		FROM   prev
+		WHERE  a.id = $1
+		RETURNING COALESCE(prev.transport_key_exchange, '')`
+	var before string
+	if err := r.pool.QueryRow(ctx, q, id, tlsVersion, keyExchange, at).Scan(&before); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", ErrNotFound
+		}
+		return "", fmt.Errorf("storage: record agent transport: %w", err)
+	}
+	return before, nil
 }
 
 // Revoke sets status=revoked + revoked_at + revoked_by (actor identity).

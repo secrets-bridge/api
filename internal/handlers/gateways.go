@@ -196,6 +196,9 @@ type gatewayHeartbeatRequest struct {
 		DiscoveryEnabled         *bool   `json:"discovery_enabled,omitempty"`
 		DiscoveryIntervalSeconds *int    `json:"discovery_interval_seconds,omitempty"`
 	} `json:"connectors,omitempty"`
+	// Transport is the TLS the replica negotiated with the control plane
+	// (api#359). Optional, for any contract version.
+	Transport *HeartbeatTransport `json:"transport,omitempty"`
 }
 
 type gatewayHeartbeatResponse struct {
@@ -281,6 +284,9 @@ func (h *Gateways) Heartbeat(c fiber.Ctx) error {
 		ReplicaID: req.ReplicaID, GatewayVersion: req.GatewayVersion, ContractVersions: req.ContractVersions,
 		Status: req.Status, InFlight: req.InFlight, CatalogVersion: req.CatalogVersion,
 		BoundTargetsVersion: req.BoundTargetsVersion,
+	}
+	if req.Transport != nil {
+		in.Transport = &services.TransportInput{TLSVersion: req.Transport.TLSVersion, KeyExchange: req.Transport.KeyExchange}
 	}
 	for _, ch := range req.Connectors {
 		in.Connectors = append(in.Connectors, services.GatewayHeartbeatConnector{
@@ -429,6 +435,8 @@ type gatewayReplicaView struct {
 	Connectors     []gatewayReplicaConnectorView `json:"connectors"`
 	FirstSeenAt    string                        `json:"first_seen_at"`
 	LastSeenAt     string                        `json:"last_seen_at"`
+	// Transport is the replica's last reported TLS (api#359).
+	Transport *TransportView `json:"transport,omitempty"`
 }
 
 // gatewayReplicaConnectorView is a connector line of a replica: enums
@@ -803,6 +811,7 @@ func (h *Gateways) AdminGet(c fiber.Ctx) error {
 			ReplicaID: r.ReplicaID.String(), GatewayVersion: r.GatewayVersion, Status: r.Status, InFlight: r.InFlight,
 			CatalogVersion: r.CatalogVersion, Connectors: replicaConnectors(r.ConnectorHealth),
 			FirstSeenAt: r.FirstSeenAt.UTC().Format(time.RFC3339), LastSeenAt: r.LastSeenAt.UTC().Format(time.RFC3339),
+			Transport: toTransportView(r.Transport),
 		})
 	}
 	scopes, err := h.svc.ConnectorScopes(c.Context(), id, d.Connectors)

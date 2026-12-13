@@ -54,8 +54,9 @@ func TestLive_GatewayDeny_RefusedWritesAreAudited(t *testing.T) {
 		if d.Actor != "user:"+nope.String() || d.Metadata["error_kind"] != "permission_denied" {
 			t.Fatalf("%s denied audit = %+v; want the caller and error_kind permission_denied", c.action, d)
 		}
-		if len(d.Metadata) != len(c.ids)+1 {
-			t.Fatalf("%s denied metadata = %v; want error_kind and %v only", c.action, d.Metadata, c.ids)
+		// error_kind, the rollup window (skills#113) and the path ids.
+		if len(d.Metadata) != len(c.ids)+2 || d.Metadata["rollup_window_seconds"] != float64(60) {
+			t.Fatalf("%s denied metadata = %v; want error_kind, rollup_window_seconds and %v only", c.action, d.Metadata, c.ids)
 		}
 		for k, v := range c.ids {
 			if d.Metadata[k] != v {

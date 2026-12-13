@@ -131,11 +131,15 @@ func (h *Agents) Heartbeat(c fiber.Ctx) error {
 	if err := c.Bind().JSON(&body); err != nil {
 		return fiber.NewError(fiber.StatusBadRequest, "invalid JSON body")
 	}
-	if err := h.svc.RecordHeartbeat(c.Context(), id, secret, services.HeartbeatInput{
+	in := services.HeartbeatInput{
 		AgentVersion: body.AgentVersion,
 		LastStatus:   body.Status,
 		Capabilities: body.Capabilities,
-	}); err != nil {
+	}
+	if body.Transport != nil {
+		in.Transport = &services.TransportInput{TLSVersion: body.Transport.TLSVersion, KeyExchange: body.Transport.KeyExchange}
+	}
+	if err := h.svc.RecordHeartbeat(c.Context(), id, secret, in); err != nil {
 		return heartbeatErr(err)
 	}
 	return c.Status(fiber.StatusOK).JSON(HeartbeatResponse{
@@ -152,6 +156,17 @@ type HeartbeatRequest struct {
 	AgentVersion string   `json:"agent_version,omitempty"`
 	ClusterName  string   `json:"cluster_name,omitempty"`
 	Capabilities []string `json:"capabilities,omitempty"`
+	// Transport is the TLS the agent negotiated with the control plane
+	// (api#359). Optional; values outside the closed sets are stored as
+	// "unknown".
+	Transport *HeartbeatTransport `json:"transport,omitempty"`
+}
+
+// HeartbeatTransport is the reported TLS version ("1.2" or "1.3") and
+// key-exchange group (an IANA TLS Supported Groups name).
+type HeartbeatTransport struct {
+	TLSVersion  string `json:"tls_version"`
+	KeyExchange string `json:"key_exchange"`
 }
 
 // HeartbeatResponse is returned for a heartbeat that carried a body.

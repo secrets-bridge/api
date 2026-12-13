@@ -38,6 +38,29 @@ type AgentAdminItem struct {
 	PublicKeyFingerprint string `json:"public_key_fingerprint,omitempty"`
 	PublicKeyVersion     int    `json:"public_key_version"`
 	PublicKeyAlgorithm   string `json:"public_key_algorithm,omitempty"`
+	// Transport is the agent's last reported TLS to the control plane
+	// (api#359). Self-reported, display only; absent when never reported.
+	Transport *TransportView `json:"transport,omitempty"`
+}
+
+// TransportView is a reported transport as the console shows it.
+type TransportView struct {
+	TLSVersion  string `json:"tls_version"`
+	KeyExchange string `json:"key_exchange"`
+	PostQuantum bool   `json:"post_quantum"`
+	ReportedAt  string `json:"reported_at"`
+}
+
+func toTransportView(t *storage.Transport) *TransportView {
+	if t == nil {
+		return nil
+	}
+	return &TransportView{
+		TLSVersion:  t.TLSVersion,
+		KeyExchange: t.KeyExchange,
+		PostQuantum: storage.IsPostQuantumKeyExchange(t.KeyExchange),
+		ReportedAt:  t.ReportedAt.UTC().Format(rfc3339Nano),
+	}
 }
 
 type agentAdminListResponse struct {
@@ -60,6 +83,7 @@ func toAgentAdminItem(r *storage.AgentAdminRow) AgentAdminItem {
 		PublicKeyFingerprint:   r.PublicKeyFingerprint,
 		PublicKeyVersion:       r.PublicKeyVersion,
 		PublicKeyAlgorithm:     r.PublicKeyAlgorithm,
+		Transport:              toTransportView(r.Transport),
 	}
 	if r.ProviderConnectionID != nil {
 		s := r.ProviderConnectionID.String()

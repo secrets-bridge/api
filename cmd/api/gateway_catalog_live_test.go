@@ -232,14 +232,17 @@ func TestLive_GatewayCatalog_TeamScoped(t *testing.T) {
 		if r.Status == "denied" {
 			denied++
 			for k := range r.Metadata {
-				if k != "error_kind" {
+				if k != "error_kind" && k != "rollup_window_seconds" && k != "suppressed_count" {
 					t.Fatalf("deny audit carries %q: %v", k, r.Metadata)
 				}
 			}
 		}
 	}
-	if denied != 3 {
-		t.Fatalf("denied bind audits = %d; want 3", denied)
+	// The two target_not_found refusals (another team's target, then an
+	// unknown one) come from one admin inside one rollup window and fold
+	// into one row (skills#113); environment_not_found is its own row.
+	if denied != 2 {
+		t.Fatalf("denied bind audits = %d; want 2", denied)
 	}
 	// Team Y cannot delete team X's binding; team X can.
 	if code, raw := c.l.callAs(t, http.MethodDelete, "/api/v1/admin/gateway-bindings/"+created.ID, c.y.admin, nil); code != http.StatusNotFound {
@@ -306,7 +309,9 @@ func TestLive_GatewayCatalog_ProductionGuardAndTeamRelation(t *testing.T) {
 			kinds[r.Metadata["error_kind"].(string)]++
 		}
 	}
-	if kinds["production_binding_platform_only"] != 3 || kinds["target_team_mismatch"] != 1 {
+	// The three production refusals come from one admin inside one
+	// rollup window and fold into one row (skills#113).
+	if kinds["production_binding_platform_only"] != 1 || kinds["target_team_mismatch"] != 1 {
 		t.Fatalf("deny audit kinds = %v", kinds)
 	}
 }

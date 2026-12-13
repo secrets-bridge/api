@@ -224,7 +224,7 @@ func TestLive_GatewayCatalogReview_MappingIsPlatformOnly(t *testing.T) {
 		t.Fatalf("mapping deny audit = %+v", rows[len(rows)-1])
 	}
 	for k := range rows[len(rows)-1].Metadata {
-		if k != "error_kind" && k != "gateway_id" && k != "connector_id" {
+		if k != "error_kind" && k != "gateway_id" && k != "connector_id" && k != "rollup_window_seconds" && k != "suppressed_count" {
 			t.Fatalf("mapping deny audit carries %q", k)
 		}
 	}
@@ -360,13 +360,14 @@ func TestLive_GatewayCatalogReview_DeleteRules(t *testing.T) {
 	if code, raw := c.l.callAs(t, http.MethodDelete, "/api/v1/admin/gateway-bindings/"+xs, c.x.admin, nil); code != http.StatusNotFound {
 		t.Fatalf("X unbinds on an unapproved connector = %d %s; want 404", code, raw)
 	}
-	// Deny audits carry the binding id and the code only.
+	// Deny audits carry the binding id, the code and the rollup counts
+	// (skills#113) only.
 	for _, r := range c.l.auditRowsWithStatus(t, "gateway.binding.delete") {
 		if r.Status != "denied" {
 			continue
 		}
 		for k := range r.Metadata {
-			if k != "error_kind" && k != "binding_id" {
+			if k != "error_kind" && k != "binding_id" && k != "rollup_window_seconds" && k != "suppressed_count" {
 				t.Fatalf("delete deny audit carries %q: %v", k, r.Metadata)
 			}
 		}

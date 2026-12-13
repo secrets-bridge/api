@@ -249,8 +249,10 @@ func TestLive_GatewayDiscovery_ScopeChangePausesDispatch(t *testing.T) {
 			denied++
 		}
 	}
-	if denied != 2 {
-		t.Fatalf("denied approve audits = %d; want 2", denied)
+	// Both refusals are scope_digest_changed by the same admin inside one
+	// rollup window, so they fold into one row (skills#113).
+	if denied != 1 {
+		t.Fatalf("denied approve audits = %d; want 1", denied)
 	}
 }
 

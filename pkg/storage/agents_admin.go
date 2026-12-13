@@ -42,6 +42,9 @@ type AgentAdminRow struct {
 	PublicKeyFingerprint string
 	PublicKeyVersion     int
 	PublicKeyAlgorithm   string
+	// Transport is what the agent last reported for its TLS to the
+	// control plane (api#359); nil when it never reported one.
+	Transport *Transport
 }
 
 // AgentAdminFilter narrows ListAdmin. Empty fields are wildcards.
@@ -61,7 +64,8 @@ const agentAdminSelect = `
 	       COALESCE(a.last_status, ''), COALESCE(a.last_error, ''),
 	       a.disabled_at, a.revoked_at, COALESCE(a.revoked_by, ''),
 	       a.created_at, COALESCE(a.public_key_fingerprint, ''), a.public_key_version,
-	       COALESCE(a.public_key_algorithm, '')
+	       COALESCE(a.public_key_algorithm, ''),
+	       a.transport_tls_version, a.transport_key_exchange, a.transport_reported_at
 	FROM agents a
 	LEFT JOIN provider_connections pc ON pc.id = a.provider_connection_id`
 
@@ -126,6 +130,8 @@ func scanAgentAdmin(row interface {
 }) (*AgentAdminRow, error) {
 	var a AgentAdminRow
 	var caps []byte
+	var tlsVersion, keyExchange *string
+	var reportedAt *time.Time
 	err := row.Scan(
 		&a.ID, &a.Name, &a.Status,
 		&a.ProviderConnectionID, &a.ProviderConnectionName,
@@ -133,7 +139,8 @@ func scanAgentAdmin(row interface {
 		&caps, &a.LastSeenAt,
 		&a.LastStatus, &a.LastError,
 		&a.DisabledAt, &a.RevokedAt, &a.RevokedBy,
-		&a.CreatedAt, &a.PublicKeyFingerprint, &a.PublicKeyVersion, &a.PublicKeyAlgorithm)
+		&a.CreatedAt, &a.PublicKeyFingerprint, &a.PublicKeyVersion, &a.PublicKeyAlgorithm,
+		&tlsVersion, &keyExchange, &reportedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
@@ -145,6 +152,9 @@ func scanAgentAdmin(row interface {
 	}
 	if a.Capabilities == nil {
 		a.Capabilities = []string{}
+	}
+	if reportedAt != nil {
+		a.Transport = &Transport{TLSVersion: derefTransport(tlsVersion), KeyExchange: derefTransport(keyExchange), ReportedAt: *reportedAt}
 	}
 	return &a, nil
 }
