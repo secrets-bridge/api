@@ -181,20 +181,20 @@ type DeleteCounts struct {
 // ---- sentinels mapped to stable HTTP codes in P3 -------------------
 
 var (
-	ErrInvalidScope             = errors.New("services: invalid scope")
-	ErrCredentialShapedKey      = errors.New("services: credential-shaped key in scope")
-	ErrSecretShapedValue        = errors.New("services: secret-shaped value in scope")
-	ErrInvalidProviderURL       = errors.New("services: invalid provider URL")
-	ErrInvalidRoleArn           = errors.New("services: invalid AWS role ARN")
-	ErrDescriptionTooLong       = errors.New("services: description too long")
-	ErrDiscoverRequiresCluster  = errors.New("services: discover_enabled requires cluster_name")
-	ErrInvalidDiscoverInterval  = errors.New("services: discover_interval_seconds must be between 60 and 86400")
-	ErrConnectionDisabled       = errors.New("services: provider connection is disabled")
-	ErrEnvironmentNotInProject  = errors.New("services: environment does not belong to project")
-	ErrInvalidName              = errors.New("services: invalid name")
-	ErrInvalidAuthMethod        = errors.New("services: invalid auth_method for provider type")
-	ErrInvalidClusterName       = errors.New("services: invalid cluster_name")
-	ErrTypeImmutable            = errors.New("services: provider connection type is immutable")
+	ErrInvalidScope            = errors.New("services: invalid scope")
+	ErrCredentialShapedKey     = errors.New("services: credential-shaped key in scope")
+	ErrSecretShapedValue       = errors.New("services: secret-shaped value in scope")
+	ErrInvalidProviderURL      = errors.New("services: invalid provider URL")
+	ErrInvalidRoleArn          = errors.New("services: invalid AWS role ARN")
+	ErrDescriptionTooLong      = errors.New("services: description too long")
+	ErrDiscoverRequiresCluster = errors.New("services: discover_enabled requires cluster_name")
+	ErrInvalidDiscoverInterval = errors.New("services: discover_interval_seconds must be between 60 and 86400")
+	ErrConnectionDisabled      = errors.New("services: provider connection is disabled")
+	ErrEnvironmentNotInProject = errors.New("services: environment does not belong to project")
+	ErrInvalidName             = errors.New("services: invalid name")
+	ErrInvalidAuthMethod       = errors.New("services: invalid auth_method for provider type")
+	ErrInvalidClusterName      = errors.New("services: invalid cluster_name")
+	ErrTypeImmutable           = errors.New("services: provider connection type is immutable")
 
 	// EPIC Q (api#99) — scoped binder sentinels mapped to stable
 	// 403 codes in api#101 (Q2). See provider_connections_binding.go
@@ -208,14 +208,14 @@ var (
 // handler surfaces in the structured error response body (e.g.
 // {error_code: "credential_in_scope", banned_key: "awsAccessKeyID"}).
 type ValidationDetail struct {
-	Err          error
-	BannedKey    string   // for ErrCredentialShapedKey
-	Field        string   // for ErrSecretShapedValue, ErrInvalidProviderURL
-	Reason       string   // for ErrInvalidProviderURL
-	MissingKeys  []string // for ErrInvalidScope
-	UnknownKeys  []string // for ErrInvalidScope
-	Length       int      // for ErrDescriptionTooLong
-	Cap          int      // for ErrDescriptionTooLong
+	Err         error
+	BannedKey   string   // for ErrCredentialShapedKey
+	Field       string   // for ErrSecretShapedValue, ErrInvalidProviderURL
+	Reason      string   // for ErrInvalidProviderURL
+	MissingKeys []string // for ErrInvalidScope
+	UnknownKeys []string // for ErrInvalidScope
+	Length      int      // for ErrDescriptionTooLong
+	Cap         int      // for ErrDescriptionTooLong
 }
 
 // Error returns the wrapped sentinel's message; the handler reads
@@ -238,6 +238,10 @@ func wrapValidation(err error, opts ...func(*ValidationDetail)) error {
 type scopeShape struct {
 	required []string
 	allowed  []string
+	// oneOf names keys where at least one has to be present. Used where
+	// a provider accepts either of two ways to say the same thing, so
+	// neither can be listed as required on its own.
+	oneOf []string
 }
 
 // scopeShapes is the canonical map of provider type -> required +
@@ -253,16 +257,40 @@ var scopeShapes = map[storage.ProviderConnectionType]scopeShape{
 		allowed:  []string{"address", "mount", "namespace", "kvPrefix"},
 	},
 	storage.ProviderConnectionTypeGCPSM: {
+		// projectID maps to the connector's "project" config key. The
+		// names differ for historical reasons and renaming would
+		// invalidate stored rows; the agent pins the project from
+		// SB_GCP_PROJECT regardless.
+		//
+		// location was missing, so a regional instance could not be
+		// described at all: the connector derives its regional endpoint
+		// from it (api#362).
 		required: []string{"projectID"},
-		allowed:  []string{"projectID", "endpoint"},
+		allowed:  []string{"projectID", "location", "endpoint"},
 	},
 	storage.ProviderConnectionTypeAzureKV: {
-		required: []string{"vaultName"},
-		allowed:  []string{"vaultName", "tenantID"},
+		// The connector takes vaultURL and requires https. vaultName
+		// predates it and is kept so stored rows stay valid, but an
+		// operator who has the URL should be able to say so (api#362).
+		oneOf:   []string{"vaultName", "vaultURL"},
+		allowed: []string{"vaultName", "vaultURL", "tenantID", "clientID"},
 	},
 	storage.ProviderConnectionTypeKubernetes: {
-		required: []string{"context"},
-		allowed:  []string{"context", "namespace"},
+		// These were written before any Kubernetes connector existed and
+		// described one that never shipped (api#362). "context" is a
+		// kubeconfig concept; the connector authenticates in-cluster
+		// only and refuses the kubeconfig key outright with
+		// ErrCredentialInConfig. Requiring it meant an operator had to
+		// invent a value the agent ignores, and could not express the
+		// namespace allowlist that is the connector's actual
+		// enumeration boundary.
+		//
+		// context stays allowed so any row already carrying one keeps
+		// validating; it is no longer required and nothing reads it.
+		// namespaceAllowlist is comma-separated, matching how the agent
+		// chart renders SB_KUBERNETES_NAMESPACE_ALLOWLIST.
+		oneOf:   []string{"namespace", "namespaceAllowlist"},
+		allowed: []string{"namespace", "namespaceAllowlist", "context"},
 	},
 }
 
@@ -270,11 +298,15 @@ var scopeShapes = map[storage.ProviderConnectionType]scopeShape{
 // auth methods. The agent's resolver picks the actual auth chain at
 // runtime; the metadata here gates what the admin form accepts.
 var authMethodsByType = map[storage.ProviderConnectionType][]string{
-	storage.ProviderConnectionTypeAWSSM:      {"default", "assume_role"},
-	storage.ProviderConnectionTypeVault:      {"token", "kubernetes"},
-	storage.ProviderConnectionTypeGCPSM:      {"default", "service_account"},
-	storage.ProviderConnectionTypeAzureKV:    {"default", "service_principal"},
-	storage.ProviderConnectionTypeKubernetes: {"in_cluster", "kubeconfig"},
+	storage.ProviderConnectionTypeAWSSM:   {"default", "assume_role"},
+	storage.ProviderConnectionTypeVault:   {"token", "kubernetes"},
+	storage.ProviderConnectionTypeGCPSM:   {"default", "service_account"},
+	storage.ProviderConnectionTypeAzureKV: {"default", "service_principal"},
+	// kubeconfig was offered before the connector existed. The one that
+	// shipped authenticates in-cluster only and refuses the kubeconfig
+	// key with ErrCredentialInConfig, so offering it here only led an
+	// operator to a job that fails at the agent (api#362).
+	storage.ProviderConnectionTypeKubernetes: {"in_cluster"},
 }
 
 // ---- credential / secret detection --------------------------------
@@ -362,6 +394,20 @@ func validateScopeShape(t storage.ProviderConnectionType, scope map[string]strin
 	for _, req := range shape.required {
 		if v, ok := scope[req]; !ok || strings.TrimSpace(v) == "" {
 			missing = append(missing, req)
+		}
+	}
+	if len(shape.oneOf) > 0 {
+		satisfied := false
+		for _, k := range shape.oneOf {
+			if v, ok := scope[k]; ok && strings.TrimSpace(v) != "" {
+				satisfied = true
+				break
+			}
+		}
+		if !satisfied {
+			// Report every candidate, so the operator sees the choice
+			// rather than guessing which one we wanted.
+			missing = append(missing, shape.oneOf...)
 		}
 	}
 	allowed := map[string]bool{}
@@ -470,16 +516,16 @@ func (s *ProviderConnectionsService) validateProviderURL(field, raw string, vaul
 // validateCommon runs the shared rules used by Create + Update.
 // Returns the first violation in §3-locked order:
 //
-//   1. name regex
-//   2. auth_method ∈ per-type allowed
-//   3. credential-shaped key refusal
-//   4. secret-shaped value detection
-//   5. shape check
-//   6. semantic checks (URL / ARN)
-//   7. cluster_name regex
-//   8. description ≤ 500
-//   9. discover_enabled requires cluster_name
-//   10. discover_interval_seconds 60-86400
+//  1. name regex
+//  2. auth_method ∈ per-type allowed
+//  3. credential-shaped key refusal
+//  4. secret-shaped value detection
+//  5. shape check
+//  6. semantic checks (URL / ARN)
+//  7. cluster_name regex
+//  8. description ≤ 500
+//  9. discover_enabled requires cluster_name
+//  10. discover_interval_seconds 60-86400
 func (s *ProviderConnectionsService) validateCommon(
 	name string,
 	t storage.ProviderConnectionType,
@@ -843,7 +889,6 @@ func (s *ProviderConnectionsService) OnDiscoverJobCompleted(ctx context.Context,
 
 // ---- helpers ------------------------------------------------------
 
-
 // diffChangedKeys returns the column names that differ between an
 // existing row and the incoming Update input. Used for the audit
 // metadata changed_keys field — operators see "scope, status" without
@@ -888,4 +933,3 @@ func sameStringMap(a, b map[string]string) bool {
 	}
 	return true
 }
-
