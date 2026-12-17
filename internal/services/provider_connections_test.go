@@ -784,3 +784,113 @@ func TestKubernetesScope_UnknownKeyStillRejected(t *testing.T) {
 		t.Fatalf("expected ErrInvalidScope for an unknown key, got %v", err)
 	}
 }
+
+// --- aws-ps (core#45, agent#67) ----------------------------------------
+
+func awsPSInput(name string, scope map[string]string) services.CreateInput {
+	return services.CreateInput{
+		Name:                    name,
+		Type:                    storage.ProviderConnectionTypeAWSPS,
+		AuthMethod:              "default",
+		Scope:                   scope,
+		DiscoverIntervalSeconds: 300,
+	}
+}
+
+func TestAWSPSScope_RegionAndPathPrefix(t *testing.T) {
+	svc := newPureSvc(t)
+	err := svc.ValidateCreate(awsPSInput("p", map[string]string{
+		"region":     "us-east-1",
+		"pathPrefix": "/team-alpha/uat",
+	}))
+	if errors.Is(err, services.ErrInvalidScope) {
+		t.Fatalf("region + pathPrefix must describe a usable connection, got %v", err)
+	}
+}
+
+// pathPrefix is the enumeration boundary. Without one a list enumerates
+// every parameter in the account, so the api asks for it rather than
+// leaving the connector to refuse later.
+func TestAWSPSScope_PathPrefixRequired(t *testing.T) {
+	svc := newPureSvc(t)
+	err := svc.ValidateCreate(awsPSInput("p", map[string]string{"region": "us-east-1"}))
+	if !errors.Is(err, services.ErrInvalidScope) {
+		t.Fatalf("expected ErrInvalidScope, got %v", err)
+	}
+	var d *services.ValidationDetail
+	if !errors.As(err, &d) {
+		t.Fatal("missing ValidationDetail")
+	}
+	if !contains(d.MissingKeys, "pathPrefix") {
+		t.Fatalf("missing_keys = %v want pathPrefix", d.MissingKeys)
+	}
+}
+
+func TestAWSPSScope_RegionRequired(t *testing.T) {
+	svc := newPureSvc(t)
+	err := svc.ValidateCreate(awsPSInput("p", map[string]string{"pathPrefix": "/team-alpha/uat"}))
+	if !errors.Is(err, services.ErrInvalidScope) {
+		t.Fatalf("expected ErrInvalidScope, got %v", err)
+	}
+}
+
+func TestAWSPSScope_OptionalKeysAccepted(t *testing.T) {
+	svc := newPureSvc(t)
+	err := svc.ValidateCreate(awsPSInput("p", map[string]string{
+		"region":     "us-east-1",
+		"pathPrefix": "/team-alpha/uat",
+		"roleArn":    "arn:aws:iam::123456789012:role/sb-agent",
+		"endpoint":   "https://ssm.us-east-1.amazonaws.com",
+		"tier":       "Standard",
+		"kmsKeyID":   "alias/sb-parameters",
+	}))
+	if errors.Is(err, services.ErrInvalidScope) {
+		t.Fatalf("documented optional keys must be accepted, got %v", err)
+	}
+}
+
+// allowPlaintext gives up the SecureString guarantee. It is an agent-env
+// decision, not connection metadata, so it must not be settable here.
+func TestAWSPSScope_AllowPlaintextIsNotScopeMetadata(t *testing.T) {
+	svc := newPureSvc(t)
+	err := svc.ValidateCreate(awsPSInput("p", map[string]string{
+		"region":         "us-east-1",
+		"pathPrefix":     "/team-alpha/uat",
+		"allowPlaintext": "true",
+	}))
+	if !errors.Is(err, services.ErrInvalidScope) {
+		t.Fatalf("expected ErrInvalidScope for allowPlaintext, got %v", err)
+	}
+}
+
+func TestAWSPSAuthMethod_MatchesAWSSM(t *testing.T) {
+	svc := newPureSvc(t)
+	for _, m := range []string{"default", "assume_role"} {
+		in := awsPSInput("p", map[string]string{"region": "us-east-1", "pathPrefix": "/team-alpha/uat"})
+		in.AuthMethod = m
+		if err := svc.ValidateCreate(in); errors.Is(err, services.ErrInvalidAuthMethod) {
+			t.Fatalf("auth method %q should be accepted, got %v", m, err)
+		}
+	}
+	in := awsPSInput("p", map[string]string{"region": "us-east-1", "pathPrefix": "/team-alpha/uat"})
+	in.AuthMethod = "in_cluster"
+	if err := svc.ValidateCreate(in); !errors.Is(err, services.ErrInvalidAuthMethod) {
+		t.Fatalf("in_cluster is not an aws-ps auth method, got %v", err)
+	}
+}
+
+// The policy selector enum is backend-owned and the console mirrors it.
+func TestAWSPS_IsAPolicySelectorProviderType(t *testing.T) {
+	if !storage.IsPolicySelectorProviderType("aws-ps") {
+		t.Fatal("aws-ps must be a valid policy selector provider type")
+	}
+	found := false
+	for _, v := range storage.PolicySelectorProviderTypes() {
+		if v == "aws-ps" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("aws-ps missing from %v", storage.PolicySelectorProviderTypes())
+	}
+}
