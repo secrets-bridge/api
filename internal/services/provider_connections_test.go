@@ -71,7 +71,7 @@ func TestCredentialRefusal_TableDriven(t *testing.T) {
 		"serviceAccountKey", "clientSecret", "subscriptionKey",
 	}
 	casings := []func(string) string{
-		func(s string) string { return s },                  // as-is
+		func(s string) string { return s }, // as-is
 		strings.ToLower,
 		strings.ToUpper,
 	}
@@ -97,7 +97,7 @@ func TestCredentialRefusal_TableDriven(t *testing.T) {
 func TestCredentialRefusal_RunsBeforeShapeCheck(t *testing.T) {
 	svc := newPureSvc(t)
 	in := validVaultInput("v")
-	in.Scope["unknown_key"] = "x" // unknown
+	in.Scope["unknown_key"] = "x"    // unknown
 	in.Scope["awsAccessKeyID"] = "y" // banned
 	err := svc.ValidateCreate(in)
 	if !errors.Is(err, services.ErrCredentialShapedKey) {
@@ -628,4 +628,159 @@ func isValidationErr(err error) bool {
 	}
 	var d *services.ValidationDetail
 	return errors.As(err, &d)
+}
+
+// --- api#362: shapes that described connectors which never shipped ----
+
+func k8sInput(name string, scope map[string]string) services.CreateInput {
+	return services.CreateInput{
+		Name:                    name,
+		Type:                    storage.ProviderConnectionTypeKubernetes,
+		AuthMethod:              "in_cluster",
+		Scope:                   scope,
+		DiscoverIntervalSeconds: 300,
+	}
+}
+
+// The old shape required "context", a kubeconfig concept. The connector
+// that shipped (core#36) authenticates in-cluster only and refuses the
+// kubeconfig key outright, so an operator had to invent a value the
+// agent ignores.
+func TestKubernetesScope_NamespaceAloneIsEnough(t *testing.T) {
+	svc := newPureSvc(t)
+	err := svc.ValidateCreate(k8sInput("k", map[string]string{"namespace": "team-alpha"}))
+	if errors.Is(err, services.ErrInvalidScope) {
+		t.Fatalf("a namespace alone must describe a usable kubernetes connection, got %v", err)
+	}
+}
+
+// namespaceAllowlist is the connector's real enumeration boundary and
+// could not be expressed at all before.
+func TestKubernetesScope_AllowlistAloneIsEnough(t *testing.T) {
+	svc := newPureSvc(t)
+	err := svc.ValidateCreate(k8sInput("k", map[string]string{
+		"namespaceAllowlist": "team-alpha,team-beta",
+	}))
+	if errors.Is(err, services.ErrInvalidScope) {
+		t.Fatalf("the namespace allowlist must be expressible, got %v", err)
+	}
+}
+
+// Neither is still an error: an empty scope describes nothing, and the
+// agent chart requires one of them too.
+func TestKubernetesScope_NeitherNamespaceNorAllowlistIsRejected(t *testing.T) {
+	svc := newPureSvc(t)
+	err := svc.ValidateCreate(k8sInput("k", map[string]string{}))
+	if !errors.Is(err, services.ErrInvalidScope) {
+		t.Fatalf("expected ErrInvalidScope, got %v", err)
+	}
+	var d *services.ValidationDetail
+	if !errors.As(err, &d) {
+		t.Fatal("missing ValidationDetail")
+	}
+	// Both candidates are reported, so the operator sees the choice
+	// rather than guessing which one we wanted.
+	if !contains(d.MissingKeys, "namespace") || !contains(d.MissingKeys, "namespaceAllowlist") {
+		t.Fatalf("missing_keys = %v want both candidates", d.MissingKeys)
+	}
+}
+
+// A row already carrying a context has to keep validating, or an
+// existing connection breaks on its next update.
+func TestKubernetesScope_ContextStillAcceptedForStoredRows(t *testing.T) {
+	svc := newPureSvc(t)
+	err := svc.ValidateCreate(k8sInput("k", map[string]string{
+		"namespace": "team-alpha",
+		"context":   "legacy-cluster",
+	}))
+	if errors.Is(err, services.ErrInvalidScope) {
+		t.Fatalf("context must stay allowed for compatibility, got %v", err)
+	}
+}
+
+// The connector refuses the kubeconfig key with ErrCredentialInConfig,
+// so offering it here only led an operator to a job that fails at the
+// agent.
+func TestKubernetesAuthMethod_KubeconfigNoLongerOffered(t *testing.T) {
+	svc := newPureSvc(t)
+	in := k8sInput("k", map[string]string{"namespace": "team-alpha"})
+	in.AuthMethod = "kubeconfig"
+	if err := svc.ValidateCreate(in); !errors.Is(err, services.ErrInvalidAuthMethod) {
+		t.Fatalf("expected ErrInvalidAuthMethod for kubeconfig, got %v", err)
+	}
+}
+
+func TestKubernetesAuthMethod_InClusterStillAccepted(t *testing.T) {
+	svc := newPureSvc(t)
+	in := k8sInput("k", map[string]string{"namespace": "team-alpha"})
+	if err := svc.ValidateCreate(in); errors.Is(err, services.ErrInvalidAuthMethod) {
+		t.Fatalf("in_cluster must stay accepted, got %v", err)
+	}
+}
+
+// A regional GCP instance could not be described: the connector derives
+// its regional endpoint from location.
+func TestGCPScope_LocationAccepted(t *testing.T) {
+	svc := newPureSvc(t)
+	err := svc.ValidateCreate(services.CreateInput{
+		Name:       "g",
+		Type:       storage.ProviderConnectionTypeGCPSM,
+		AuthMethod: "default",
+		Scope: map[string]string{
+			"projectID": "demo-project",
+			"location":  "europe-west1",
+		},
+		DiscoverIntervalSeconds: 300,
+	})
+	if errors.Is(err, services.ErrInvalidScope) {
+		t.Fatalf("location must be expressible for a regional instance, got %v", err)
+	}
+}
+
+// The connector takes vaultURL; vaultName predates it. Either should
+// describe the connection, and stored rows carry vaultName.
+func TestAzureScope_EitherVaultNameOrURL(t *testing.T) {
+	svc := newPureSvc(t)
+	for _, scope := range []map[string]string{
+		{"vaultName": "example-vault"},
+		{"vaultURL": "https://example-vault.vault.azure.net/"},
+		{"vaultName": "example-vault", "vaultURL": "https://example-vault.vault.azure.net/"},
+	} {
+		err := svc.ValidateCreate(services.CreateInput{
+			Name:                    "a",
+			Type:                    storage.ProviderConnectionTypeAzureKV,
+			AuthMethod:              "default",
+			Scope:                   scope,
+			DiscoverIntervalSeconds: 300,
+		})
+		if errors.Is(err, services.ErrInvalidScope) {
+			t.Fatalf("scope %v should be accepted, got %v", scope, err)
+		}
+	}
+}
+
+func TestAzureScope_NeitherVaultNameNorURLIsRejected(t *testing.T) {
+	svc := newPureSvc(t)
+	err := svc.ValidateCreate(services.CreateInput{
+		Name:                    "a",
+		Type:                    storage.ProviderConnectionTypeAzureKV,
+		AuthMethod:              "default",
+		Scope:                   map[string]string{"tenantID": "00000000-0000-0000-0000-000000000000"},
+		DiscoverIntervalSeconds: 300,
+	})
+	if !errors.Is(err, services.ErrInvalidScope) {
+		t.Fatalf("expected ErrInvalidScope, got %v", err)
+	}
+}
+
+// oneOf must not weaken the unknown-key check.
+func TestKubernetesScope_UnknownKeyStillRejected(t *testing.T) {
+	svc := newPureSvc(t)
+	err := svc.ValidateCreate(k8sInput("k", map[string]string{
+		"namespace": "team-alpha",
+		"server":    "https://attacker.example.com",
+	}))
+	if !errors.Is(err, services.ErrInvalidScope) {
+		t.Fatalf("expected ErrInvalidScope for an unknown key, got %v", err)
+	}
 }
