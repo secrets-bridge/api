@@ -55,6 +55,7 @@ type ProviderConnectionType string
 
 const (
 	ProviderConnectionTypeAWSSM      ProviderConnectionType = "aws-sm"
+	ProviderConnectionTypeAWSPS      ProviderConnectionType = "aws-ps"
 	ProviderConnectionTypeVault      ProviderConnectionType = "vault"
 	ProviderConnectionTypeGCPSM      ProviderConnectionType = "gcp-sm"
 	ProviderConnectionTypeAzureKV    ProviderConnectionType = "azure-kv"
@@ -74,6 +75,7 @@ const (
 // (returns a defensive copy so callers can't mutate).
 var policySelectorProviderTypes = []string{
 	string(ProviderConnectionTypeAWSSM),
+	string(ProviderConnectionTypeAWSPS),
 	string(ProviderConnectionTypeVault),
 	string(ProviderConnectionTypeGCPSM),
 	string(ProviderConnectionTypeAzureKV),
@@ -94,6 +96,7 @@ func PolicySelectorProviderTypes() []string {
 func IsPolicySelectorProviderType(v string) bool {
 	switch v {
 	case string(ProviderConnectionTypeAWSSM),
+		string(ProviderConnectionTypeAWSPS),
 		string(ProviderConnectionTypeVault),
 		string(ProviderConnectionTypeGCPSM),
 		string(ProviderConnectionTypeAzureKV),

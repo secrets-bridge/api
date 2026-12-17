@@ -252,6 +252,16 @@ var scopeShapes = map[storage.ProviderConnectionType]scopeShape{
 		required: []string{"region"},
 		allowed:  []string{"region", "roleArn", "endpoint"},
 	},
+	storage.ProviderConnectionTypeAWSPS: {
+		// pathPrefix is the enumeration boundary, not a convenience.
+		// Parameter Store names form a path hierarchy, IAM policies are
+		// written against it, and the connector refuses a ref that
+		// resolves outside it. Without one a list would enumerate every
+		// parameter in the account, which is why it is required here as
+		// well as in the connector and the agent resolver.
+		required: []string{"region", "pathPrefix"},
+		allowed:  []string{"region", "pathPrefix", "roleArn", "endpoint", "tier", "kmsKeyID"},
+	},
 	storage.ProviderConnectionTypeVault: {
 		required: []string{"address", "mount"},
 		allowed:  []string{"address", "mount", "namespace", "kvPrefix"},
@@ -299,6 +309,7 @@ var scopeShapes = map[storage.ProviderConnectionType]scopeShape{
 // runtime; the metadata here gates what the admin form accepts.
 var authMethodsByType = map[storage.ProviderConnectionType][]string{
 	storage.ProviderConnectionTypeAWSSM:   {"default", "assume_role"},
+	storage.ProviderConnectionTypeAWSPS:   {"default", "assume_role"},
 	storage.ProviderConnectionTypeVault:   {"token", "kubernetes"},
 	storage.ProviderConnectionTypeGCPSM:   {"default", "service_account"},
 	storage.ProviderConnectionTypeAzureKV: {"default", "service_principal"},
