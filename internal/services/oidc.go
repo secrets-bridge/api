@@ -50,16 +50,16 @@ import (
 // OIDCConfig carries the static knobs. Constructed by cmd/api from
 // SB_OIDC_* env vars.
 type OIDCConfig struct {
-	Issuer          string
-	ClientID        string
-	ClientSecret    string
-	RedirectURL     string
-	Scopes          []string
-	PostLogoutURL   string
+	Issuer        string
+	ClientID      string
+	ClientSecret  string
+	RedirectURL   string
+	Scopes        []string
+	PostLogoutURL string
 	// StateTTL bounds how long an in-flight /start → /callback round
 	// trip can take. 5 minutes covers IdP redirect + user interaction
 	// + MFA challenge without leaving stale state in Redis.
-	StateTTL        time.Duration
+	StateTTL time.Duration
 
 	// GroupClaim is the ID-token claim that carries the user's
 	// groups (architect Q5, Slice E). Default `groups`. When empty,
@@ -108,14 +108,14 @@ var ErrOIDC = errors.New("services: oidc")
 // OIDCService coordinates provider discovery + OAuth2 client + the
 // SessionService.
 type OIDCService struct {
-	provider     *oidc.Provider
-	verifier     *oidc.IDTokenVerifier
-	oauth        *oauth2.Config
-	cfg          OIDCConfig
-	users        storage.LocalUserRepository
-	sessions     *SessionService
-	audit        storage.AuditEventRepository
-	rdb          *runtime.Client
+	provider *oidc.Provider
+	verifier *oidc.IDTokenVerifier
+	oauth    *oauth2.Config
+	cfg      OIDCConfig
+	users    storage.LocalUserRepository
+	sessions *SessionService
+	audit    storage.AuditEventRepository
+	rdb      *runtime.Client
 
 	// Slice E plumbing (group-claim → role mapping). Nil when
 	// GroupClaim is empty; the reconciler short-circuits.
@@ -411,7 +411,10 @@ func (s *OIDCService) HandleCallback(ctx context.Context, state, boundState, cod
 		AMR           []string `json:"amr"`
 		ACR           string   `json:"acr"`
 		Iss           string   `json:"iss"`
-		Groups        []string `json:"groups"`
+		// No Groups field: a typed slice cannot carry the absent /
+		// empty / overage distinction that readGroupClaim exists to
+		// preserve (#369), and having one invited a second code path
+		// that skipped the check for the default claim name.
 	}
 	if err := idToken.Claims(&claims); err != nil {
 		s.auditFailure(ctx, "claims_decode", err)
@@ -462,11 +465,44 @@ func (s *OIDCService) HandleCallback(ctx context.Context, state, boundState, cod
 	// configured GroupMap. Reads the configured claim out of the
 	// raw token so `SB_OIDC_GROUP_CLAIM=roles` (or similar) works
 	// without changing the typed struct.
-	groups := claims.Groups
-	if s.cfg.GroupClaim != "" && s.cfg.GroupClaim != "groups" {
-		groups = extractGroups(idToken, s.cfg.GroupClaim)
+	// Read the configured claim out of the raw token for every claim
+	// name, including the default `groups`. The typed claims.Groups
+	// field cannot carry the absent / empty / overage distinction, and
+	// taking a different path for the default name meant the most common
+	// configuration was the one that skipped the check (#369).
+	rawClaims := map[string]any{}
+	if err := idToken.Claims(&rawClaims); err != nil {
+		s.auditFailure(ctx, "claims_decode", err)
+		return nil, fmt.Errorf("%w: decode raw claims: %v", ErrOIDC, err)
 	}
-	if user.PendingApproval {
+	gc := readGroupClaim(rawClaims, s.cfg.GroupClaim)
+	groups := gc.Groups
+
+	switch {
+	case gc.Overage:
+		// The IdP dropped the claim because it was too large, so this
+		// token says nothing about the user's groups. Reconciling would
+		// read that silence as "no groups" and REVOKE every grant
+		// carrying granted_by=system:oidc, taking access away from
+		// someone for joining one group too many.
+		//
+		// Skipping leaves existing grants alone, which matches what the
+		// adjacent reconcile_failed path already does: the user
+		// authenticated, we just could not sync grants. Login is not
+		// failed, and the audit row names the cause.
+		_ = s.audit.Append(ctx, &storage.AuditEvent{
+			Actor:    "system:oidc",
+			Action:   "auth.oidc.reconcile_skipped",
+			Resource: "user:" + user.ID.String(),
+			Status:   storage.AuditStatusFailure,
+			Metadata: map[string]any{
+				"reason":      "group_claim_overage",
+				"group_claim": s.cfg.GroupClaim,
+				"detail": "the IdP signalled the group claim was too large to include " +
+					"(_claim_names), so grants were left unchanged rather than revoked",
+			},
+		})
+	case user.PendingApproval:
 		// api#266: an account waiting for approval gets a session that
 		// can only read /users/me and sign out
 		// (middleware.RequireApprovedExcept), and no grants from the
@@ -479,7 +515,7 @@ func (s *OIDCService) HandleCallback(ctx context.Context, state, boundState, cod
 			Status:   storage.AuditStatusSuccess,
 			Metadata: map[string]any{"reason": "pending_approval"},
 		})
-	} else if s.reconciler != nil {
+	case s.reconciler != nil:
 		if err := s.reconciler.Reconcile(ctx, user.ID.String(), groups); err != nil {
 			// Don't fail the login — the user authenticated; we just
 			// couldn't sync grants. Audit and continue.
@@ -807,7 +843,7 @@ func (r *RoleReconciler) Reconcile(ctx context.Context, userID string, groups []
 			Resource: "user:" + userID,
 			Status:   storage.AuditStatusFailure,
 			Metadata: map[string]any{
-				"groups":             groups,
+				"groups":              groups,
 				"configured_map_keys": mapKeys,
 			},
 		})
@@ -815,24 +851,62 @@ func (r *RoleReconciler) Reconcile(ctx context.Context, userID string, groups []
 	return nil
 }
 
-// extractGroups pulls a string-slice claim by name from the ID
-// token. Used when the operator overrides `SB_OIDC_GROUP_CLAIM`
-// away from the default `groups` (e.g. Authentik's `roles`).
-func extractGroups(idToken *oidc.IDToken, claimName string) []string {
+// groupClaim is what the ID token said about the user's groups.
+//
+// The three states are distinct on purpose. "The claim was absent" and
+// "the claim was an empty list" used to collapse into the same nil
+// slice, so the reconciler could not tell a user who genuinely lost
+// every mapped group from a token that never carried the claim at all
+// (#369). It revoked grants either way.
+type groupClaim struct {
+	// Groups is the list the token carried. Empty when Present is false.
+	Groups []string
+	// Present is true when the configured claim appeared in the token,
+	// including as an empty list.
+	Present bool
+	// Overage is true when the IdP signalled that it left the claim out
+	// because it was too large to include. Microsoft Entra ID does this
+	// past 200 groups in a JWT: it drops `groups` and adds a
+	// `_claim_names` entry naming it, with `_claim_sources` pointing at
+	// a Graph endpoint that holds the real list.
+	//
+	// Microsoft's guidance is to test for the presence of `_claim_names`
+	// and not to rely on its value, which is what this does.
+	Overage bool
+}
+
+// readGroupClaim inspects a decoded claim set for the configured claim.
+// It works on the raw map rather than a typed field so a deployment can
+// point SB_OIDC_GROUP_CLAIM at `roles`, or any other name, without a
+// code change.
+//
+// It takes the map rather than the *oidc.IDToken so it stays a pure
+// function of its input: an IDToken cannot be constructed outside the
+// library, which would have left this untestable.
+func readGroupClaim(raw map[string]any, claimName string) groupClaim {
 	if claimName == "" {
-		return nil
+		return groupClaim{}
 	}
-	raw := map[string]any{}
-	if err := idToken.Claims(&raw); err != nil {
-		return nil
+
+	// Check the overage indicator before the claim itself: when the IdP
+	// has signalled an overage the claim is absent *because* it was too
+	// large, which is the opposite of "this user has no groups".
+	if names, ok := raw["_claim_names"].(map[string]any); ok {
+		if _, named := names[claimName]; named {
+			return groupClaim{Overage: true}
+		}
 	}
+
 	v, ok := raw[claimName]
 	if !ok {
-		return nil
+		return groupClaim{}
 	}
 	arr, ok := v.([]any)
 	if !ok {
-		return nil
+		// Present but not a list. Still Present: the IdP sent the claim,
+		// it is just not a shape we can read, and treating that as "no
+		// groups" is the bug this type exists to avoid.
+		return groupClaim{Present: true}
 	}
 	out := make([]string, 0, len(arr))
 	for _, x := range arr {
@@ -840,7 +914,7 @@ func extractGroups(idToken *oidc.IDToken, claimName string) []string {
 			out = append(out, s)
 		}
 	}
-	return out
+	return groupClaim{Groups: out, Present: true}
 }
 
 // --- helpers --------------------------------------------------------
