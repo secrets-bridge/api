@@ -61,6 +61,20 @@ type OIDCConfig struct {
 	// + MFA challenge without leaving stale state in Redis.
 	StateTTL time.Duration
 
+	// AllowUnverifiedEmailNewAccounts lets a sign-in with no
+	// `email_verified` claim CREATE an account, bound to
+	// (issuer, subject). It never lets one reach an existing account.
+	//
+	// It exists for Microsoft Entra ID, which does not normally emit
+	// `email_verified`: without an identity row there is nothing but the
+	// email to go on, and the M2 gate fails closed. Turn it on only for
+	// a trusted single-tenant issuer, where every subject the IdP sends
+	// is someone the operator already governs.
+	//
+	// Default false. Once an account has an identity row this setting is
+	// irrelevant to it, so it only ever affects a first sign-in.
+	AllowUnverifiedEmailNewAccounts bool
+
 	// GroupClaim is the ID-token claim that carries the user's
 	// groups (architect Q5, Slice E). Default `groups`. When empty,
 	// group-mapping is disabled and JIT-provisioned users carry no
@@ -120,6 +134,64 @@ type OIDCService struct {
 	// Slice E plumbing (group-claim → role mapping). Nil when
 	// GroupClaim is empty; the reconciler short-circuits.
 	reconciler *RoleReconciler
+
+	// identities binds accounts by (issuer, subject) instead of by
+	// email (api#268). Nil keeps the pre-#268 email-only behaviour, so
+	// an install that has not wired it is unchanged rather than broken.
+	identities UserIdentityRepository
+}
+
+// UserIdentityRepository is the slice of storage.UserIdentities this
+// service needs. Declared here so a test can substitute a fake without
+// a live Postgres.
+type UserIdentityRepository interface {
+	GetBySubject(ctx context.Context, issuer, subject string) (*storage.UserIdentity, error)
+	Link(ctx context.Context, id *storage.UserIdentity) error
+}
+
+// WithUserIdentities wires the (issuer, subject) binding. cmd/api calls
+// it once the repository exists; returns the receiver so the wiring
+// stays a one-liner.
+func (s *OIDCService) WithUserIdentities(r UserIdentityRepository) *OIDCService {
+	s.identities = r
+	return s
+}
+
+// bindIdentityIfSelfCreated writes the user_identities row for an
+// account this provider just created, so the next sign-in resolves by
+// (issuer, subject) and never consults the email claim.
+//
+// It is deliberately quiet about failure: the user has authenticated and
+// the account exists, so refusing the session over a binding we can
+// retry on the next sign-in would be the wrong trade. The audit row
+// records which way it went.
+func (s *OIDCService) bindIdentityIfSelfCreated(ctx context.Context, u *storage.LocalUser, issuer, subject, email string) {
+	if s.identities == nil || u == nil {
+		return
+	}
+	err := s.identities.Link(ctx, &storage.UserIdentity{
+		UserID:       u.ID,
+		ProviderType: "oidc",
+		Issuer:       issuer,
+		Subject:      subject,
+		EmailAtLink:  strings.ToLower(strings.TrimSpace(email)),
+		// The account was created by this sign-in, so the identity is
+		// the only way into it.
+		CreatedAccount: true,
+	})
+	status := storage.AuditStatusSuccess
+	meta := map[string]any{"iss": issuer, "sub": subject, "source": "jit_provision"}
+	if err != nil {
+		status = storage.AuditStatusFailure
+		meta["error"] = err.Error()
+	}
+	_ = s.audit.Append(ctx, &storage.AuditEvent{
+		Actor:    "system:oidc",
+		Action:   "user.identity_link",
+		Resource: "user:" + u.ID.String(),
+		Status:   status,
+		Metadata: meta,
+	})
 }
 
 // WithRoleReconciler attaches the repositories the group-claim
@@ -425,29 +497,90 @@ func (s *OIDCService) HandleCallback(ctx context.Context, state, boundState, cod
 		return nil, fmt.Errorf("%w: id_token missing sub claim", ErrOIDC)
 	}
 
-	// M2 (api#191): local_users rows are matched (and JIT-created) by
-	// email, so the email must be one the IdP verified. Without this a
-	// different `sub` with an unverified email equal to an existing
-	// user's address signs in AS that user. Fail closed when the
-	// claim is missing, false, or there is no email at all (the old
-	// sub-as-email fallback could collide with a real address the
-	// same way). Proper (iss, sub) linking needs a schema change.
-	if strings.TrimSpace(claims.Email) == "" || !emailVerifiedClaim(claims.EmailVerified) {
-		kind := "email_unverified"
-		if strings.TrimSpace(claims.Email) == "" {
-			kind = "email_missing"
+	// Identity first (api#268). Once an account has a user_identities row
+	// for this issuer, (iss, sub) IS the account, and the email claim is
+	// not consulted at all: not to match, and not to verify.
+	//
+	// That ordering is what makes Microsoft Entra ID usable. Entra does
+	// not normally emit `email_verified`, and the M2 gate below fails
+	// closed without it, so every Entra user was refused with
+	// `email_unverified`. The gate is right for a path that matches
+	// accounts by email; the fix is to stop matching by email, not to
+	// weaken it.
+	var user *storage.LocalUser
+	if s.identities != nil {
+		id, err := s.identities.GetBySubject(ctx, claims.Iss, claims.Sub)
+		switch {
+		case err == nil:
+			u, uerr := s.users.Get(ctx, id.UserID)
+			if uerr != nil {
+				s.auditCallbackDenied(ctx, "account_missing", "", map[string]any{
+					"sub": claims.Sub, "iss": claims.Iss,
+				})
+				return nil, fmt.Errorf("%w: identity has no account", ErrOIDC)
+			}
+			user = u
+		case errors.Is(err, storage.ErrNotFound):
+			// Fall through to the email path below.
+		default:
+			return nil, fmt.Errorf("%w: identity lookup: %v", ErrOIDC, err)
 		}
-		s.auditCallbackDenied(ctx, kind, "", map[string]any{
-			"sub":   claims.Sub,
-			"iss":   claims.Iss,
-			"email": claims.Email,
-		})
-		return nil, fmt.Errorf("%w: email not verified by the identity provider", ErrOIDC)
 	}
 
-	user, err := s.upsertLocalUser(ctx, claims.Sub, claims.Email, claims.Name)
-	if err != nil {
-		return nil, fmt.Errorf("%w: jit provision: %v", ErrOIDC, err)
+	if user == nil {
+		// M2 (api#191): without an identity row, local_users rows are
+		// matched (and JIT-created) by email, so the email must be one
+		// the IdP verified. Without this a different `sub` with an
+		// unverified email equal to an existing user's address signs in
+		// AS that user.
+		//
+		// An unverified email may therefore never reach an EXISTING
+		// account. It may create a new one, bound to (iss, sub) so the
+		// email is never load-bearing again, but only when an operator
+		// has opted in for a trusted single-tenant issuer.
+		verified := emailVerifiedClaim(claims.EmailVerified)
+		hasEmail := strings.TrimSpace(claims.Email) != ""
+		switch {
+		case !hasEmail:
+			s.auditCallbackDenied(ctx, "email_missing", "", map[string]any{
+				"sub": claims.Sub, "iss": claims.Iss,
+			})
+			return nil, fmt.Errorf("%w: id_token carries no email", ErrOIDC)
+		case !verified && !s.cfg.AllowUnverifiedEmailNewAccounts:
+			s.auditCallbackDenied(ctx, "email_unverified", "", map[string]any{
+				"sub": claims.Sub, "iss": claims.Iss, "email": claims.Email,
+			})
+			// The guidance goes in the error, which reaches the operator,
+			// rather than the audit row, which the allowlist keeps to
+			// structured values.
+			return nil, fmt.Errorf("%w: no identity for this issuer and the email is not verified; "+
+				"set SB_OIDC_ALLOW_UNVERIFIED_EMAIL_NEW_ACCOUNTS=true for a trusted single-tenant "+
+				"issuer that does not emit email_verified", ErrOIDC)
+		case !verified:
+			// Opted in: a new account only. Never an existing one.
+			if _, err := s.users.GetByEmail(ctx, strings.ToLower(strings.TrimSpace(claims.Email))); err == nil {
+				s.auditCallbackDenied(ctx, "email_has_account", "", map[string]any{
+					"sub": claims.Sub, "iss": claims.Iss,
+				})
+				return nil, fmt.Errorf("%w: the email already has an account and the claim is "+
+					"unverified, so it cannot be matched; the owner links this issuer from "+
+					"their account page", ErrOIDC)
+			} else if !errors.Is(err, storage.ErrNotFound) {
+				return nil, fmt.Errorf("%w: email lookup: %v", ErrOIDC, err)
+			}
+		}
+
+		u, err := s.upsertLocalUser(ctx, claims.Sub, claims.Email, claims.Name)
+		if err != nil {
+			return nil, fmt.Errorf("%w: jit provision: %v", ErrOIDC, err)
+		}
+		user = u
+		// Bind the identity so this account never depends on the email
+		// claim again. Only for an account this provider created: a
+		// pre-existing password or console-SSO account matched by email
+		// is linked through the account page with a fresh second
+		// factor, never silently here (review point from api#268).
+		s.bindIdentityIfSelfCreated(ctx, user, claims.Iss, claims.Sub, claims.Email)
 	}
 
 	// API-S-05: a disabled account must not get a session through SSO
@@ -495,11 +628,13 @@ func (s *OIDCService) HandleCallback(ctx context.Context, state, boundState, cod
 			Action:   "auth.oidc.reconcile_skipped",
 			Resource: "user:" + user.ID.String(),
 			Status:   storage.AuditStatusFailure,
+			// `reason` is the machine-readable code. The explanation
+			// belongs in the log and the operator docs, not in every
+			// audit row: the metadata allowlist rejects free prose and
+			// is right to (api#275).
 			Metadata: map[string]any{
 				"reason":      "group_claim_overage",
 				"group_claim": s.cfg.GroupClaim,
-				"detail": "the IdP signalled the group claim was too large to include " +
-					"(_claim_names), so grants were left unchanged rather than revoked",
 			},
 		})
 	case user.PendingApproval:

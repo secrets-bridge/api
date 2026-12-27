@@ -78,6 +78,10 @@ var auditMetaKeys = map[string]auditMetaKind{
 
 	// enums and codes
 	"actor_permission_attempted": metaToken, "actor_permission_used": metaToken, "algorithm": metaToken,
+	// api#268: how a user_identities binding came about, e.g.
+	// "jit_provision". Asked for in review so the trail shows the
+	// provenance of every binding, not only the conflicts.
+	"source":           metaToken,
 	"attempted_action": metaToken, "decision": metaToken, "env_kind": metaToken, "environment_kind": metaToken,
 	"error_kind": metaToken, "expected_provider_type": metaToken, "factor": metaToken, "job_status": metaToken,
 	"job_type": metaToken, "key_exchange": metaToken, "previous_key_exchange": metaToken, "tls_version": metaToken,

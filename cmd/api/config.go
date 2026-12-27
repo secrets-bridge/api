@@ -112,8 +112,14 @@ type Config struct {
 	// `user_roles` against `OIDCGroupMap` (the JSON parses at
 	// boot via `ValidateOIDCGroupMap` so a typo fails the boot
 	// rather than silently producing wrong access).
-	OIDCGroupClaim string            // default "groups"
-	OIDCGroupMap   map[string]string // raw value via SB_OIDC_GROUP_MAP env (JSON object)
+	OIDCGroupClaim string // default "groups"
+
+	// api#268: lets a sign-in with no `email_verified` claim CREATE an
+	// account bound to (issuer, subject). It never lets one reach an
+	// existing account. For Microsoft Entra ID, which does not normally
+	// emit the claim. Only for a trusted single-tenant issuer.
+	OIDCAllowUnverifiedEmailNewAccounts bool
+	OIDCGroupMap                        map[string]string // raw value via SB_OIDC_GROUP_MAP env (JSON object)
 
 	// MFADevAllowPwd is the interim unblock for app-level MFA (Slice
 	// H). When true AND SB_ENV=dev, the SessionService treats any live
@@ -246,38 +252,39 @@ type Config struct {
 func loadConfig() Config {
 	env := envOr("SB_ENV", ModeProduction)
 	return Config{
-		Addr:                           envOr("API_ADDR", ":8080"),
-		LogoBackfill:                   envBool(envLogoBackfill, true),
-		ShutdownGrace:                  envDuration("API_SHUTDOWN_GRACE", 15*time.Second),
-		Env:                            env,
-		AllowInsecureVaultAddr:         envBool("SB_ALLOW_INSECURE_VAULT_ADDR", false),
-		AllowUnsealedWraps:             envBool("SB_ALLOW_UNSEALED_WRAPS", false),
-		ProviderConnRejectSecretValues: envBool("SB_PROVIDER_CONN_REJECT_SECRETS", true),
-		BootstrapAdminUserID:           envOr("SB_BOOTSTRAP_ADMIN_USER_ID", ""),
-		RetiredEnvSet:                  retiredEnvSet(),
-		BootstrapAdminEmail:            envOr("SB_BOOTSTRAP_ADMIN_EMAIL", ""),
-		PublicURL:                      envOr("SB_PUBLIC_URL", ""),
-		BootstrapAdminPassword:         envOr("SB_BOOTSTRAP_ADMIN_PASSWORD", ""),
-		DevSeedPassword:                envOr("SB_DEV_SEED_PASSWORD", ""),
-		OIDCIssuer:                     envOr("SB_OIDC_ISSUER", ""),
-		OIDCClientID:                   envOr("SB_OIDC_CLIENT_ID", ""),
-		OIDCClientSecret:               envOr("SB_OIDC_CLIENT_SECRET", ""),
-		OIDCRedirectURL:                envOr("SB_OIDC_REDIRECT_URL", ""),
-		OIDCScopes:                     envOr("SB_OIDC_SCOPES", "openid profile email"),
-		OIDCPostLogout:                 envOr("SB_OIDC_POST_LOGOUT_REDIRECT", ""),
-		OIDCGroupClaim:                 envOr("SB_OIDC_GROUP_CLAIM", "groups"),
-		OIDCGroupMap:                   parseOIDCGroupMap(envOr("SB_OIDC_GROUP_MAP", "")),
-		MFADevAllowPwd:                 envBool("SB_MFA_DEV_ALLOW_PWD", false),
-		MFATOTPIssuer:                  envOr("SB_MFA_TOTP_ISSUER", "Secrets Bridge"),
-		MFAWebAuthnRPID:                envOr("SB_MFA_WEBAUTHN_RP_ID", ""),
-		MFAWebAuthnRPDisplayName:       envOr("SB_MFA_WEBAUTHN_RP_DISPLAY_NAME", "Secrets Bridge"),
-		MFAWebAuthnRPOrigins:           splitCommaTrim(envOr("SB_MFA_WEBAUTHN_RP_ORIGINS", "")),
-		OIDCTrustAMRForMFA:             envBool("SB_OIDC_TRUSTED_AMR_MFA", false),
-		RequireMFAAtLogin:              envBool("SB_REQUIRE_MFA_AT_LOGIN", env != ModeDev),
-		RequireMFAAtLoginInvalid:       envBoolInvalid("SB_REQUIRE_MFA_AT_LOGIN"),
-		AllowInsecureHeaderAuth:        envBool("SB_ALLOW_INSECURE_HEADER_AUTH", false),
-		AllowDirectAgentMint:           envBool("SB_ALLOW_DIRECT_AGENT_MINT", false),
-		GatewayDiscoveryLeaseTTL:       envDuration("SB_GATEWAY_DISCOVERY_LEASE_TTL", 0),
+		Addr:                                envOr("API_ADDR", ":8080"),
+		LogoBackfill:                        envBool(envLogoBackfill, true),
+		ShutdownGrace:                       envDuration("API_SHUTDOWN_GRACE", 15*time.Second),
+		Env:                                 env,
+		AllowInsecureVaultAddr:              envBool("SB_ALLOW_INSECURE_VAULT_ADDR", false),
+		AllowUnsealedWraps:                  envBool("SB_ALLOW_UNSEALED_WRAPS", false),
+		ProviderConnRejectSecretValues:      envBool("SB_PROVIDER_CONN_REJECT_SECRETS", true),
+		BootstrapAdminUserID:                envOr("SB_BOOTSTRAP_ADMIN_USER_ID", ""),
+		RetiredEnvSet:                       retiredEnvSet(),
+		BootstrapAdminEmail:                 envOr("SB_BOOTSTRAP_ADMIN_EMAIL", ""),
+		PublicURL:                           envOr("SB_PUBLIC_URL", ""),
+		BootstrapAdminPassword:              envOr("SB_BOOTSTRAP_ADMIN_PASSWORD", ""),
+		DevSeedPassword:                     envOr("SB_DEV_SEED_PASSWORD", ""),
+		OIDCIssuer:                          envOr("SB_OIDC_ISSUER", ""),
+		OIDCClientID:                        envOr("SB_OIDC_CLIENT_ID", ""),
+		OIDCClientSecret:                    envOr("SB_OIDC_CLIENT_SECRET", ""),
+		OIDCRedirectURL:                     envOr("SB_OIDC_REDIRECT_URL", ""),
+		OIDCScopes:                          envOr("SB_OIDC_SCOPES", "openid profile email"),
+		OIDCPostLogout:                      envOr("SB_OIDC_POST_LOGOUT_REDIRECT", ""),
+		OIDCGroupClaim:                      envOr("SB_OIDC_GROUP_CLAIM", "groups"),
+		OIDCAllowUnverifiedEmailNewAccounts: envBool("SB_OIDC_ALLOW_UNVERIFIED_EMAIL_NEW_ACCOUNTS", false),
+		OIDCGroupMap:                        parseOIDCGroupMap(envOr("SB_OIDC_GROUP_MAP", "")),
+		MFADevAllowPwd:                      envBool("SB_MFA_DEV_ALLOW_PWD", false),
+		MFATOTPIssuer:                       envOr("SB_MFA_TOTP_ISSUER", "Secrets Bridge"),
+		MFAWebAuthnRPID:                     envOr("SB_MFA_WEBAUTHN_RP_ID", ""),
+		MFAWebAuthnRPDisplayName:            envOr("SB_MFA_WEBAUTHN_RP_DISPLAY_NAME", "Secrets Bridge"),
+		MFAWebAuthnRPOrigins:                splitCommaTrim(envOr("SB_MFA_WEBAUTHN_RP_ORIGINS", "")),
+		OIDCTrustAMRForMFA:                  envBool("SB_OIDC_TRUSTED_AMR_MFA", false),
+		RequireMFAAtLogin:                   envBool("SB_REQUIRE_MFA_AT_LOGIN", env != ModeDev),
+		RequireMFAAtLoginInvalid:            envBoolInvalid("SB_REQUIRE_MFA_AT_LOGIN"),
+		AllowInsecureHeaderAuth:             envBool("SB_ALLOW_INSECURE_HEADER_AUTH", false),
+		AllowDirectAgentMint:                envBool("SB_ALLOW_DIRECT_AGENT_MINT", false),
+		GatewayDiscoveryLeaseTTL:            envDuration("SB_GATEWAY_DISCOVERY_LEASE_TTL", 0),
 	}
 }
 

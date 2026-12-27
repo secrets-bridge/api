@@ -10,13 +10,42 @@ package services
 // issuer URLs, or real JWKS. PKCE + lookup are stdlib + pure logic.
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"os"
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"golang.org/x/crypto/bcrypt"
+
+	"github.com/secrets-bridge/api/pkg/storage"
 )
+
+// fakeAuditSink captures Append so a test can assert on what was
+// recorded. The repo's other fakes panic on Append, which is the one
+// method these paths use.
+type fakeAuditSink struct {
+	events []*storage.AuditEvent
+}
+
+func (f *fakeAuditSink) Append(_ context.Context, e *storage.AuditEvent) error {
+	f.events = append(f.events, e)
+	return nil
+}
+func (f *fakeAuditSink) AppendTx(context.Context, pgx.Tx, *storage.AuditEvent) error {
+	panic("unused")
+}
+func (f *fakeAuditSink) Query(context.Context, storage.AuditQuery) ([]*storage.AuditEvent, error) {
+	panic("unused")
+}
+func (f *fakeAuditSink) ListPolicyRuleHistory(
+	context.Context, uuid.UUID, int,
+) ([]*storage.AuditEvent, bool, error) {
+	panic("unused")
+}
 
 func TestPKCE_S256ShaMatchesRFC7636Example(t *testing.T) {
 	// RFC 7636 Appendix B example: verifier "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
@@ -341,5 +370,132 @@ func TestReadGroupClaim_SkipsNonStringMembers(t *testing.T) {
 	}, "groups")
 	if len(got.Groups) != 2 {
 		t.Fatalf("got %v want the two usable strings", got.Groups)
+	}
+}
+
+// --- #268: bind by (issuer, subject), not by email ---------------------
+
+// fakeIdentities is the slice of storage.UserIdentities the OIDC
+// service needs, so these paths run without a live Postgres.
+type fakeIdentities struct {
+	bySubject map[string]*storage.UserIdentity
+	linked    []*storage.UserIdentity
+	linkErr   error
+}
+
+func (f *fakeIdentities) GetBySubject(_ context.Context, issuer, subject string) (*storage.UserIdentity, error) {
+	if id, ok := f.bySubject[issuer+"|"+subject]; ok {
+		return id, nil
+	}
+	return nil, storage.ErrNotFound
+}
+
+func (f *fakeIdentities) Link(_ context.Context, id *storage.UserIdentity) error {
+	if f.linkErr != nil {
+		return f.linkErr
+	}
+	f.linked = append(f.linked, id)
+	return nil
+}
+
+// The ordering is the fix: an account with an identity row must resolve
+// by (issuer, subject) and never touch the email claim, because Entra ID
+// does not emit email_verified and the M2 gate fails closed without it.
+func TestOIDCConfig_IdentityLookupComesBeforeTheEmailGate(t *testing.T) {
+	src, err := os.ReadFile("oidc.go")
+	if err != nil {
+		t.Fatalf("read source: %v", err)
+	}
+	body := string(src)
+	identityAt := strings.Index(body, "s.identities.GetBySubject(ctx, claims.Iss, claims.Sub)")
+	gateAt := strings.Index(body, "emailVerifiedClaim(claims.EmailVerified)")
+	if identityAt < 0 || gateAt < 0 {
+		t.Fatalf("expected both the identity lookup and the email gate in the callback")
+	}
+	if identityAt > gateAt {
+		t.Fatal("the email gate runs before the identity lookup, so an IdP that omits " +
+			"email_verified is refused even for an account that already has an identity")
+	}
+}
+
+// The knob only ever affects a FIRST sign-in; it must never let an
+// unverified email reach an account that already exists.
+func TestOIDCConfig_UnverifiedEmailNewAccountsDefaultsOff(t *testing.T) {
+	var cfg OIDCConfig
+	if cfg.AllowUnverifiedEmailNewAccounts {
+		t.Fatal("the unverified-email path must be opt-in, not the default")
+	}
+}
+
+func TestWithUserIdentities_IsOptional(t *testing.T) {
+	// Nil keeps the pre-#268 behaviour rather than panicking, so an
+	// install that has not wired the repository is unchanged.
+	s := &OIDCService{}
+	if s.identities != nil {
+		t.Fatal("identities should start nil")
+	}
+	f := &fakeIdentities{}
+	if got := s.WithUserIdentities(f); got != s {
+		t.Fatal("WithUserIdentities should return the receiver")
+	}
+	if s.identities == nil {
+		t.Fatal("identities not wired")
+	}
+}
+
+func TestBindIdentityIfSelfCreated_WritesTheRow(t *testing.T) {
+	f := &fakeIdentities{}
+	aud := &fakeAuditSink{}
+	u := &storage.LocalUser{ID: uuid.New(), Email: "dev@example.com"}
+	s := &OIDCService{identities: f, audit: aud}
+
+	s.bindIdentityIfSelfCreated(context.Background(), u, "https://login.microsoftonline.com/t/v2.0", "sub-1", "Dev@Example.com ")
+
+	if len(f.linked) != 1 {
+		t.Fatalf("expected one identity row, got %d", len(f.linked))
+	}
+	got := f.linked[0]
+	if got.Issuer != "https://login.microsoftonline.com/t/v2.0" || got.Subject != "sub-1" {
+		t.Fatalf("bound the wrong identity: %+v", got)
+	}
+	if got.EmailAtLink != "dev@example.com" {
+		t.Fatalf("email_at_link should be normalised, got %q", got.EmailAtLink)
+	}
+	if !got.CreatedAccount {
+		t.Fatal("the account was created by this sign-in, so created_account must be true")
+	}
+	if got.UserID != u.ID {
+		t.Fatal("bound to the wrong user")
+	}
+	if len(aud.events) != 1 || aud.events[0].Action != "user.identity_link" {
+		t.Fatalf("expected a user.identity_link audit row, got %+v", aud.events)
+	}
+}
+
+// A failed binding must not cost the user their session: they
+// authenticated, the account exists, and the next sign-in retries.
+func TestBindIdentityIfSelfCreated_FailureIsAuditedNotFatal(t *testing.T) {
+	f := &fakeIdentities{linkErr: storage.ErrIdentityTaken}
+	aud := &fakeAuditSink{}
+	s := &OIDCService{identities: f, audit: aud}
+	s.bindIdentityIfSelfCreated(context.Background(), &storage.LocalUser{ID: uuid.New()}, "iss", "sub", "a@example.com")
+
+	if len(aud.events) != 1 {
+		t.Fatalf("the failure should be audited, got %d events", len(aud.events))
+	}
+	if aud.events[0].Status != storage.AuditStatusFailure {
+		t.Fatalf("status = %v want failure", aud.events[0].Status)
+	}
+	if aud.events[0].Metadata["error"] == nil {
+		t.Fatal("the audit row should carry the error")
+	}
+}
+
+func TestBindIdentityIfSelfCreated_NoRepoIsANoOp(t *testing.T) {
+	aud := &fakeAuditSink{}
+	s := &OIDCService{audit: aud}
+	s.bindIdentityIfSelfCreated(context.Background(), &storage.LocalUser{ID: uuid.New()}, "iss", "sub", "a@example.com")
+	if len(aud.events) != 0 {
+		t.Fatal("with no repository wired there is nothing to bind and nothing to audit")
 	}
 }
