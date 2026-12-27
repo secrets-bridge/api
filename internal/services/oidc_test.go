@@ -146,7 +146,7 @@ func TestSafeReturnTo(t *testing.T) {
 		{"/\r\nSet-Cookie: x=y", "/"},
 		{"/\x00", "/"},
 		{"/\x7f", "/"},
-		{"/\u0085", "/"}, // C1 control
+		{"/\u0085", "/"},   // C1 control
 		{"/\xff\xfe", "/"}, // invalid UTF-8
 		{"javascript:alert(1)", "/"},
 		{"requests/123", "/"},
@@ -208,5 +208,138 @@ func TestDummyHashCostMatchesUserHashCost(t *testing.T) {
 	}
 	if cost != passwordBcryptCost {
 		t.Fatalf("dummy hash cost %d != passwordBcryptCost %d", cost, passwordBcryptCost)
+	}
+}
+
+// --- #369: absent, empty and overage are three different states -------
+
+func TestReadGroupClaim_PresentWithValues(t *testing.T) {
+	got := readGroupClaim(map[string]any{
+		"groups": []any{"sb-admins", "sb-approvers"},
+	}, "groups")
+	if !got.Present || got.Overage {
+		t.Fatalf("got %+v want Present, not Overage", got)
+	}
+	if len(got.Groups) != 2 || got.Groups[0] != "sb-admins" {
+		t.Fatalf("groups = %v", got.Groups)
+	}
+}
+
+// An empty list is a real answer: this user has no mapped groups, and
+// revoking their OIDC-provisioned grants is correct.
+func TestReadGroupClaim_PresentButEmpty(t *testing.T) {
+	got := readGroupClaim(map[string]any{"groups": []any{}}, "groups")
+	if !got.Present {
+		t.Fatal("an empty list is still the claim being present")
+	}
+	if got.Overage || len(got.Groups) != 0 {
+		t.Fatalf("got %+v", got)
+	}
+}
+
+// Absent is NOT the same as empty. The caller has to be able to tell.
+func TestReadGroupClaim_Absent(t *testing.T) {
+	got := readGroupClaim(map[string]any{"sub": "abc"}, "groups")
+	if got.Present {
+		t.Fatal("claim was not in the token; Present must be false")
+	}
+	if got.Overage {
+		t.Fatal("no overage was signalled")
+	}
+}
+
+// Entra ID past 200 groups: it drops `groups` and names it in
+// `_claim_names`. Reading that as "no groups" is what revoked grants.
+func TestReadGroupClaim_EntraOverage(t *testing.T) {
+	got := readGroupClaim(map[string]any{
+		"sub":          "abc",
+		"_claim_names": map[string]any{"groups": "src1"},
+		"_claim_sources": map[string]any{
+			"src1": map[string]any{"endpoint": "https://graph.microsoft.com/v1.0/users/abc/getMemberObjects"},
+		},
+	}, "groups")
+	if !got.Overage {
+		t.Fatal("an overage indicator naming the claim must set Overage")
+	}
+	if got.Present {
+		t.Fatal("the claim is absent; Present must be false")
+	}
+	if len(got.Groups) != 0 {
+		t.Fatalf("no groups can be known from an overage token, got %v", got.Groups)
+	}
+}
+
+// The overage indicator only counts when it names the claim we read.
+// An overage on some unrelated claim must not block group mapping.
+func TestReadGroupClaim_OverageOnADifferentClaimIsIgnored(t *testing.T) {
+	got := readGroupClaim(map[string]any{
+		"groups":       []any{"sb-admins"},
+		"_claim_names": map[string]any{"somethingElse": "src1"},
+	}, "groups")
+	if got.Overage {
+		t.Fatal("the overage named a different claim")
+	}
+	if !got.Present || len(got.Groups) != 1 {
+		t.Fatalf("got %+v want the groups to still be read", got)
+	}
+}
+
+// Microsoft says to test for the presence of _claim_names and not to
+// rely on its value, so a malformed sources block must not matter.
+func TestReadGroupClaim_OverageWithoutUsableSources(t *testing.T) {
+	got := readGroupClaim(map[string]any{
+		"_claim_names": map[string]any{"groups": "src1"},
+	}, "groups")
+	if !got.Overage {
+		t.Fatal("presence of the indicator is enough; sources are not required")
+	}
+}
+
+// A configurable claim name is the whole reason this reads the raw map:
+// SB_OIDC_GROUP_CLAIM=roles is the recommended Entra setup.
+func TestReadGroupClaim_HonoursTheConfiguredName(t *testing.T) {
+	raw := map[string]any{
+		"groups": []any{"should-not-be-read"},
+		"roles":  []any{"sb-admin"},
+	}
+	got := readGroupClaim(raw, "roles")
+	if len(got.Groups) != 1 || got.Groups[0] != "sb-admin" {
+		t.Fatalf("got %v want the roles claim", got.Groups)
+	}
+	// And an overage on `roles` is detected under that name too.
+	ov := readGroupClaim(map[string]any{"_claim_names": map[string]any{"roles": "s"}}, "roles")
+	if !ov.Overage {
+		t.Fatal("overage must be detected for the configured claim name")
+	}
+}
+
+// An empty claim name disables group mapping entirely; the reconciler
+// short-circuits on it.
+func TestReadGroupClaim_EmptyClaimNameReadsNothing(t *testing.T) {
+	got := readGroupClaim(map[string]any{"groups": []any{"sb-admins"}}, "")
+	if got.Present || got.Overage || len(got.Groups) != 0 {
+		t.Fatalf("got %+v want the zero value", got)
+	}
+}
+
+// Present but the wrong shape still counts as present: the IdP sent
+// something, and calling that "no groups" is the bug.
+func TestReadGroupClaim_PresentButNotAList(t *testing.T) {
+	got := readGroupClaim(map[string]any{"groups": "sb-admins"}, "groups")
+	if !got.Present {
+		t.Fatal("the claim was in the token, so Present must be true")
+	}
+	if len(got.Groups) != 0 {
+		t.Fatalf("an unreadable shape yields no groups, got %v", got.Groups)
+	}
+}
+
+// Non-string members are skipped rather than failing the whole claim.
+func TestReadGroupClaim_SkipsNonStringMembers(t *testing.T) {
+	got := readGroupClaim(map[string]any{
+		"groups": []any{"sb-admins", 7, "", nil, "sb-approvers"},
+	}, "groups")
+	if len(got.Groups) != 2 {
+		t.Fatalf("got %v want the two usable strings", got.Groups)
 	}
 }
