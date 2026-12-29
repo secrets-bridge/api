@@ -760,15 +760,16 @@ func newApp(cfg Config, logger *slog.Logger, pool *storage.Pool, rdb *runtime.Cl
 		}
 		oidcCtx, oidcCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		oidcSvc, err := services.NewOIDCService(oidcCtx, services.OIDCConfig{
-			Issuer:         cfg.OIDCIssuer,
-			ClientID:       cfg.OIDCClientID,
-			ClientSecret:   cfg.OIDCClientSecret,
-			RedirectURL:    cfg.OIDCRedirectURL,
-			Scopes:         strings.Fields(cfg.OIDCScopes),
-			PostLogoutURL:  cfg.OIDCPostLogout,
-			GroupClaim:     cfg.OIDCGroupClaim,
-			GroupMap:       cfg.OIDCGroupMap,
-			TrustAMRForMFA: cfg.OIDCTrustAMRForMFA,
+			Issuer:                          cfg.OIDCIssuer,
+			ClientID:                        cfg.OIDCClientID,
+			ClientSecret:                    cfg.OIDCClientSecret,
+			RedirectURL:                     cfg.OIDCRedirectURL,
+			Scopes:                          strings.Fields(cfg.OIDCScopes),
+			PostLogoutURL:                   cfg.OIDCPostLogout,
+			GroupClaim:                      cfg.OIDCGroupClaim,
+			GroupMap:                        cfg.OIDCGroupMap,
+			TrustAMRForMFA:                  cfg.OIDCTrustAMRForMFA,
+			AllowUnverifiedEmailNewAccounts: cfg.OIDCAllowUnverifiedEmailNewAccounts,
 		}, localUsersRepoInApp, sessionSvc, auditRepo, rdb)
 		oidcCancel()
 		if err != nil {
@@ -781,6 +782,11 @@ func newApp(cfg Config, logger *slog.Logger, pool *storage.Pool, rdb *runtime.Cl
 		// — admin assignments and the SB_BOOTSTRAP_ADMIN grant are
 		// invisible to it.
 		oidcSvc = oidcSvc.WithRoleReconciler(roleRepo, userRoleRepo)
+		// api#268 — bind accounts by (issuer, subject) rather than by
+		// email. Without this the service keeps the pre-#268 email-only
+		// behaviour, which refuses any IdP that does not emit
+		// `email_verified`, Microsoft Entra ID among them.
+		oidcSvc = oidcSvc.WithUserIdentities(storage.NewUserIdentities(pool))
 		oidcH := handlers.NewOIDC(oidcSvc, sessionSvc, cookieMode)
 		// /start gets the same NAT-aware per-IP cap as /auth/login —
 		// it's the public surface that can spawn IdP redirects.
