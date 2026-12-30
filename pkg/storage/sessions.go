@@ -23,6 +23,25 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// SessionKind is the sessions.kind column. A zero value is not valid:
+// callers state the kind so a new issue path cannot default into the
+// wider of the two by forgetting the field.
+type SessionKind string
+
+const (
+	// SessionKindBrowser is an interactive session behind the
+	// `sb_session` cookie.
+	SessionKindBrowser SessionKind = "browser"
+	// SessionKindDevice is held by a headless client that completed a
+	// device authorization grant. Subject to the api#375 ceiling.
+	SessionKindDevice SessionKind = "device"
+)
+
+// Valid reports whether k is a kind the schema accepts.
+func (k SessionKind) Valid() bool {
+	return k == SessionKindBrowser || k == SessionKindDevice
+}
+
 // Session mirrors a row in the sessions table.
 type Session struct {
 	ID             uuid.UUID
@@ -35,6 +54,12 @@ type Session struct {
 	RevokedAt      *time.Time
 	IP             string
 	UserAgent      string
+
+	// Kind separates a browser session from one a headless client
+	// holds after a device authorization grant (api#374). A device
+	// session carries the permission ceiling in api#375, so anything
+	// that widens what a session may do must read this.
+	Kind SessionKind
 
 	// UserDisabled is the owning local_users.disabled flag at lookup
 	// time. Only GetByTokenHash fills it (same round trip, PK join);
@@ -77,10 +102,13 @@ func (r *Sessions) Create(ctx context.Context, s *Session) error {
 	if s.ExpiresAt.IsZero() || s.IdleExpiresAt.IsZero() {
 		return errors.New("storage: session expires_at + idle_expires_at required")
 	}
+	if !s.Kind.Valid() {
+		return fmt.Errorf("storage: session kind %q invalid", s.Kind)
+	}
 	const q = `
 		INSERT INTO sessions
-		    (user_id, token_hash, expires_at, idle_expires_at, last_mfa_at, ip, user_agent)
-		VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), NULLIF($7, ''))
+		    (user_id, token_hash, expires_at, idle_expires_at, last_mfa_at, ip, user_agent, kind)
+		VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), NULLIF($7, ''), $8)
 		RETURNING id, created_at`
 	var lastMFA any
 	if s.LastMFAAt != nil {
@@ -88,7 +116,7 @@ func (r *Sessions) Create(ctx context.Context, s *Session) error {
 	}
 	if err := r.pool.QueryRow(ctx, q,
 		s.UserID, s.TokenHash, s.ExpiresAt.UTC(), s.IdleExpiresAt.UTC(),
-		lastMFA, s.IP, s.UserAgent,
+		lastMFA, s.IP, s.UserAgent, string(s.Kind),
 	).Scan(&s.ID, &s.CreatedAt); err != nil {
 		return fmt.Errorf("storage: create session: %w", err)
 	}
@@ -107,7 +135,7 @@ func (r *Sessions) GetByTokenHash(ctx context.Context, tokenHash []byte) (*Sessi
 	const q = `
 		SELECT s.id, s.user_id, s.token_hash, s.created_at, s.expires_at, s.idle_expires_at,
 		       s.last_mfa_at, s.revoked_at, COALESCE(s.ip, ''), COALESCE(s.user_agent, ''),
-		       u.disabled, u.pending_approval
+		       s.kind, u.disabled, u.pending_approval
 		FROM sessions s
 		JOIN local_users u ON u.id = s.user_id
 		WHERE s.token_hash = $1`
@@ -115,7 +143,7 @@ func (r *Sessions) GetByTokenHash(ctx context.Context, tokenHash []byte) (*Sessi
 	if err := r.pool.QueryRow(ctx, q, tokenHash).Scan(
 		&s.ID, &s.UserID, &s.TokenHash, &s.CreatedAt, &s.ExpiresAt, &s.IdleExpiresAt,
 		&s.LastMFAAt, &s.RevokedAt, &s.IP, &s.UserAgent,
-		&s.UserDisabled, &s.UserPending,
+		&s.Kind, &s.UserDisabled, &s.UserPending,
 	); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
@@ -197,7 +225,7 @@ func (r *Sessions) RevokeAllForUser(ctx context.Context, userID uuid.UUID, at ti
 func (r *Sessions) ListActiveForUser(ctx context.Context, userID uuid.UUID, now time.Time) ([]*Session, error) {
 	const q = `
 		SELECT id, user_id, token_hash, created_at, expires_at, idle_expires_at,
-		       last_mfa_at, revoked_at, COALESCE(ip, ''), COALESCE(user_agent, '')
+		       last_mfa_at, revoked_at, COALESCE(ip, ''), COALESCE(user_agent, ''), kind
 		FROM sessions
 		WHERE user_id = $1
 		  AND revoked_at IS NULL
@@ -214,7 +242,7 @@ func (r *Sessions) ListActiveForUser(ctx context.Context, userID uuid.UUID, now 
 		var s Session
 		if err := rows.Scan(
 			&s.ID, &s.UserID, &s.TokenHash, &s.CreatedAt, &s.ExpiresAt, &s.IdleExpiresAt,
-			&s.LastMFAAt, &s.RevokedAt, &s.IP, &s.UserAgent,
+			&s.LastMFAAt, &s.RevokedAt, &s.IP, &s.UserAgent, &s.Kind,
 		); err != nil {
 			return nil, fmt.Errorf("storage: scan session: %w", err)
 		}

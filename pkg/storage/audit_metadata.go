@@ -94,7 +94,7 @@ var auditMetaKeys = map[string]auditMetaKind{
 
 	// names
 	"acr": metaName, "agent_version": metaName, "application_name": metaName, "base_url": metaURL,
-	"client_id": metaName, "cluster_name": metaName, "destination_secret_ref": metaName,
+	"client_id": metaName, "client_name": metaName, "cluster_name": metaName, "destination_secret_ref": metaName,
 	"display_name": metaName, "email": metaEmail, "environment": metaName, "role": metaName, "email_at_link": metaEmail, "environment_name": metaName,
 	"expected_cluster_name": metaName, "ip": metaName, "iss": metaName, "key": metaName, "label": metaName,
 	"name": metaName, "project_filter": metaName, "public_url": metaURL, "reason": metaName, "sub": metaName, "target_secret_ref": metaName,
@@ -138,8 +138,8 @@ var auditMetaKeys = map[string]auditMetaKind{
 	// lists
 	"deleted_policy_rule_ids": metaIDList,
 	"allowed_ops":             metaTokenList, "amr": metaTokenList, "permissions": metaTokenList, "permissions_added": metaTokenList,
-	"permissions_removed": metaTokenList,
-	"allowed_domains":     metaNameList, "allowed_keys": metaNameList, "capabilities": metaNameList,
+	"permissions_removed": metaTokenList, "requested_scope": metaTokenList,
+	"allowed_domains": metaNameList, "allowed_keys": metaNameList, "capabilities": metaNameList,
 	"changed_keys": metaNameList, "configured_map_keys": metaNameList, "groups": metaNameList,
 	"key_names": metaNameList, "selector_keys": metaNameList, "scope_keys": metaNameList,
 

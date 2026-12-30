@@ -49,6 +49,19 @@ type SessionPolicy struct {
 	AbsoluteTTL time.Duration
 	StepUpTTL   time.Duration
 	DevAllowPwd bool
+
+	// DeviceIdleTTL and DeviceAbsoluteTTL govern sessions a headless
+	// client holds after a device authorization grant (api#374).
+	//
+	// They default to the same value, so a device session is bounded
+	// by its absolute lifetime alone. An MCP server sits idle between
+	// tool calls, sometimes for hours, and idle time does not signal
+	// abandonment for a daemon the way it does for a browser tab. A
+	// shorter idle TTL would kill the session mid-workday without
+	// shortening the window during which the credential sits on disk,
+	// which is the exposure that actually matters here.
+	DeviceIdleTTL     time.Duration
+	DeviceAbsoluteTTL time.Duration
 }
 
 // DefaultSessionPolicy is what cmd/api wires.
@@ -57,6 +70,12 @@ func DefaultSessionPolicy() SessionPolicy {
 		IdleTTL:     30 * time.Minute,
 		AbsoluteTTL: 8 * time.Hour,
 		StepUpTTL:   15 * time.Minute,
+		// Slightly longer than a browser session's 8h: repeating a
+		// device flow costs a browser round trip, so the friction is
+		// higher. Still short enough that a session dies overnight
+		// rather than living until someone remembers to revoke it.
+		DeviceIdleTTL:     12 * time.Hour,
+		DeviceAbsoluteTTL: 12 * time.Hour,
 	}
 }
 
@@ -87,6 +106,12 @@ func (s *SessionService) WithPolicy(p SessionPolicy) *SessionService {
 	if p.IdleTTL > 0 && p.AbsoluteTTL > 0 {
 		if p.StepUpTTL <= 0 {
 			p.StepUpTTL = s.policy.StepUpTTL
+		}
+		if p.DeviceIdleTTL <= 0 {
+			p.DeviceIdleTTL = s.policy.DeviceIdleTTL
+		}
+		if p.DeviceAbsoluteTTL <= 0 {
+			p.DeviceAbsoluteTTL = s.policy.DeviceAbsoluteTTL
 		}
 		s.policy = p
 	}
@@ -178,22 +203,48 @@ type IssuedSession struct {
 // ErrSessionInvalid is the only validation failure exposed.
 var ErrSessionInvalid = errors.New("services: session invalid")
 
-// Issue creates a new session for `userID`. The cookie value is
+// Issue creates a browser session for `userID`. The cookie value is
 // returned plaintext exactly once — callers must put it in the
 // Set-Cookie response immediately and forget it.
 func (s *SessionService) Issue(ctx context.Context, userID uuid.UUID, ip, userAgent string) (*IssuedSession, error) {
+	return s.issue(ctx, userID, ip, userAgent, storage.SessionKindBrowser)
+}
+
+// IssueDevice creates a session for a headless client that completed a
+// device authorization grant (api#374). The token is returned plaintext
+// exactly once, in the token endpoint's response body rather than a
+// Set-Cookie header, because the holder has no cookie jar.
+//
+// It is the same session row as any other, so revocation, logout and
+// expiry apply unchanged. What differs is the TTL pair and the
+// permission ceiling api#375 enforces on `kind = 'device'`.
+func (s *SessionService) IssueDevice(ctx context.Context, userID uuid.UUID, ip, userAgent string) (*IssuedSession, error) {
+	return s.issue(ctx, userID, ip, userAgent, storage.SessionKindDevice)
+}
+
+func (s *SessionService) issue(
+	ctx context.Context,
+	userID uuid.UUID,
+	ip, userAgent string,
+	kind storage.SessionKind,
+) (*IssuedSession, error) {
 	cookie, hash, err := newSessionToken()
 	if err != nil {
 		return nil, fmt.Errorf("services: mint session token: %w", err)
 	}
 	now := time.Now().UTC()
+	absoluteTTL, idleTTL := s.policy.AbsoluteTTL, s.policy.IdleTTL
+	if kind == storage.SessionKindDevice {
+		absoluteTTL, idleTTL = s.policy.DeviceAbsoluteTTL, s.policy.DeviceIdleTTL
+	}
 	row := &storage.Session{
 		UserID:        userID,
 		TokenHash:     hash,
-		ExpiresAt:     now.Add(s.policy.AbsoluteTTL),
-		IdleExpiresAt: now.Add(s.policy.IdleTTL),
+		ExpiresAt:     now.Add(absoluteTTL),
+		IdleExpiresAt: now.Add(idleTTL),
 		IP:            ip,
 		UserAgent:     userAgent,
+		Kind:          kind,
 	}
 	if err := s.sessions.Create(ctx, row); err != nil {
 		return nil, fmt.Errorf("services: persist session: %w", err)
@@ -208,6 +259,7 @@ func (s *SessionService) Issue(ctx context.Context, userID uuid.UUID, ip, userAg
 			"session_id":      row.ID.String(),
 			"expires_at":      row.ExpiresAt.Format(time.RFC3339Nano),
 			"idle_expires_at": row.IdleExpiresAt.Format(time.RFC3339Nano),
+			"kind":            string(kind),
 			"ip":              ip,
 			"user_agent":      userAgent,
 		},
@@ -265,7 +317,11 @@ func (s *SessionService) Validate(ctx context.Context, cookieValue string) (*sto
 		return nil, ErrSessionInvalid
 	}
 
-	newIdle := now.Add(s.policy.IdleTTL)
+	idleTTL := s.policy.IdleTTL
+	if session.Kind == storage.SessionKindDevice {
+		idleTTL = s.policy.DeviceIdleTTL
+	}
+	newIdle := now.Add(idleTTL)
 	// Don't let the idle TTL slide past the absolute lifetime.
 	if newIdle.After(session.ExpiresAt) {
 		newIdle = session.ExpiresAt
@@ -285,6 +341,28 @@ func (s *SessionService) Validate(ctx context.Context, cookieValue string) (*sto
 		session.IdleExpiresAt = newIdle
 	}
 	return session, nil
+}
+
+// RevokeByID revokes a session the caller already holds the id for,
+// without needing its plaintext token. The device flow uses it to drop
+// a session it minted but could not attach to an authorization, so the
+// row can never be used by anyone.
+func (s *SessionService) RevokeByID(ctx context.Context, id uuid.UUID) error {
+	now := time.Now().UTC()
+	if err := s.sessions.Revoke(ctx, id, now); err != nil {
+		return fmt.Errorf("services: revoke session: %w", err)
+	}
+	_ = s.audit.Append(ctx, &storage.AuditEvent{
+		Actor:    "system:session",
+		Action:   "session.revoke",
+		Resource: "session:" + id.String(),
+		Status:   storage.AuditStatusSuccess,
+		Metadata: map[string]any{
+			"session_id": id.String(),
+			"reason":     "issued_but_unclaimed",
+		},
+	})
+	return nil
 }
 
 // revokeForDisabledUser revokes a session whose owner is disabled and
