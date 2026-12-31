@@ -508,7 +508,16 @@ func newApp(cfg Config, logger *slog.Logger, pool *storage.Pool, rdb *runtime.Cl
 
 	// RBAC resolver for the `auth.Require(perm)` middleware. Loads each
 	// caller's user_role assignments + the role catalog at request time.
-	rbacResolver := auth.NewRepoResolver(userRoleRepo, roleRepo)
+	//
+	// api#375: wrapped in the device-session ceiling so every consumer
+	// below inherits it, route guards and the service-layer scope
+	// resolvers alike. A device session sees only the grants the
+	// ceiling permits; a browser session passes through untouched.
+	// Wrapping once here is why no route has to remember the ceiling.
+	rbacResolver := auth.NewCeilingResolver(auth.NewRepoResolver(userRoleRepo, roleRepo))
+	// Ceiling refusals are audited with the permission that was tried,
+	// so an assistant probing the boundary is visible in the trail.
+	auth.SetDeviceCeilingAuditor(auditRepo)
 
 	// Slice N3: cross-team HTTP handler. Constructed here so it gets
 	// the resolver pair already in scope.

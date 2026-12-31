@@ -99,6 +99,13 @@ func Require(perm Permission, r Resolver) fiber.Handler {
 		if !ok {
 			return fiber.NewError(fiber.StatusUnauthorized, "authentication required")
 		}
+		// api#375: refuse and audit before the grant check, where the
+		// attempted permission is still known. The CeilingResolver has
+		// already filtered the grants, so this names the refusal rather
+		// than creating it.
+		if err := refuseIfBeyondDeviceCeiling(c, perm); err != nil {
+			return err
+		}
 		grants, err := r.Resolve(c.Context(), userID)
 		if err != nil {
 			return fiber.NewError(fiber.StatusInternalServerError, err.Error())
@@ -133,6 +140,13 @@ func RequireAny(perm Permission, r Resolver) fiber.Handler {
 		if !ok {
 			return fiber.NewError(fiber.StatusUnauthorized, "authentication required")
 		}
+		// api#375: refuse and audit before the grant check, where the
+		// attempted permission is still known. The CeilingResolver has
+		// already filtered the grants, so this names the refusal rather
+		// than creating it.
+		if err := refuseIfBeyondDeviceCeiling(c, perm); err != nil {
+			return err
+		}
 		grants, err := r.Resolve(c.Context(), userID)
 		if err != nil {
 			return fiber.NewError(fiber.StatusInternalServerError, err.Error())
@@ -164,6 +178,13 @@ func RequireAnyOf(r Resolver, perms ...Permission) fiber.Handler {
 		userID, ok := IdentityFromContext(c.Context())
 		if !ok {
 			return fiber.NewError(fiber.StatusUnauthorized, "authentication required")
+		}
+		// api#375: refuse and audit before the grant check, where the
+		// attempted permission is still known. The CeilingResolver has
+		// already filtered the grants, so this names the refusal rather
+		// than creating it.
+		if err := refuseIfBeyondDeviceCeiling(c, perms...); err != nil {
+			return err
 		}
 		grants, err := r.Resolve(c.Context(), userID)
 		if err != nil {
@@ -197,6 +218,13 @@ func RequireAnyOfGlobal(r Resolver, perms ...Permission) fiber.Handler {
 		userID, ok := IdentityFromContext(c.Context())
 		if !ok {
 			return fiber.NewError(fiber.StatusUnauthorized, "authentication required")
+		}
+		// api#375: refuse and audit before the grant check, where the
+		// attempted permission is still known. The CeilingResolver has
+		// already filtered the grants, so this names the refusal rather
+		// than creating it.
+		if err := refuseIfBeyondDeviceCeiling(c, perms...); err != nil {
+			return err
 		}
 		held, err := HoldsAnyGlobal(c.Context(), r, userID, perms...)
 		if err != nil {
@@ -314,6 +342,13 @@ func RequireScoped(perm Permission, scope ScopeFn, r Resolver) fiber.Handler {
 		userID, ok := IdentityFromContext(c.Context())
 		if !ok {
 			return fiber.NewError(fiber.StatusUnauthorized, "authentication required")
+		}
+		// api#375: refuse and audit before the grant check, where the
+		// attempted permission is still known. The CeilingResolver has
+		// already filtered the grants, so this names the refusal rather
+		// than creating it.
+		if err := refuseIfBeyondDeviceCeiling(c, perm); err != nil {
+			return err
 		}
 		reqScope, err := scope(c)
 		if err != nil {

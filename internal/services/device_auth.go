@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/secrets-bridge/api/internal/auth"
 	"github.com/secrets-bridge/api/pkg/runtime"
 	"github.com/secrets-bridge/api/pkg/storage"
 )
@@ -183,6 +184,14 @@ func (s *DeviceAuthService) Start(
 		return nil, err
 	}
 	userHash := hashUserCode(userCode)
+
+	// api#375: clamp the client's requested scope to the device-session
+	// ceiling before it is persisted. A client may ask for less than the
+	// ceiling but never more, so what the approval screen shows the
+	// person and what this row records are both truthful about the most
+	// the session could ever do. The ceiling is enforced again on every
+	// request; this is not the boundary, it is the record.
+	requestedScope = auth.IntersectWithDeviceCeiling(requestedScope)
 
 	row := &storage.DeviceAuthorization{
 		DeviceCodeHash: deviceHash,
