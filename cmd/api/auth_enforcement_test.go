@@ -32,6 +32,13 @@ func newEnforcementTestApp() *fiber.App {
 	}
 	// A representative public route must stay reachable.
 	v1.Post("/auth/login", leak)
+	// Device grant (api#374): two routes a headless client reaches with
+	// only its device code, and two a PERSON reaches, which must stay
+	// behind the gate.
+	v1.Post("/auth/device/start", leak)
+	v1.Post("/auth/device/token", leak)
+	v1.Get("/auth/device", leak)
+	v1.Post("/auth/device/decide", leak)
 	return app
 }
 
@@ -101,5 +108,33 @@ func TestUnauthenticated_HeaderIdentityIsNotABypass(t *testing.T) {
 		map[string]string{"X-User-Id": "00000000-0000-4000-8000-000000000001"})
 	if got != http.StatusUnauthorized {
 		t.Fatalf("X-User-Id with opt-in OFF = %d; want 401 (header must not grant identity)", got)
+	}
+}
+
+// The device grant splits its routes across the gate on purpose. The
+// client-facing pair carries the device code as its credential and has
+// no session yet, so it must be public. The person-facing pair grants a
+// headless client the right to act as that person, so it must NOT be:
+// publishing it would let anyone who guessed a user code approve their
+// own device without ever logging in.
+func TestUnauthenticated_DeviceGrantRoutesSplitAcrossTheGate(t *testing.T) {
+	app := newEnforcementTestApp()
+
+	for _, p := range []string{
+		"/api/v1/auth/device/start",
+		"/api/v1/auth/device/token",
+	} {
+		if got := statusOf(t, app, http.MethodPost, p, nil); got == http.StatusUnauthorized {
+			t.Errorf("POST %s unauthenticated = 401; a client has no session at this point", p)
+		}
+	}
+
+	if got := statusOf(t, app, http.MethodGet, "/api/v1/auth/device", nil); got != http.StatusUnauthorized {
+		t.Errorf("GET /api/v1/auth/device unauthenticated = %d; want 401 "+
+			"(anyone could resolve a pending authorization)", got)
+	}
+	if got := statusOf(t, app, http.MethodPost, "/api/v1/auth/device/decide", nil); got != http.StatusUnauthorized {
+		t.Errorf("POST /api/v1/auth/device/decide unauthenticated = %d; want 401 "+
+			"(anyone could approve a device to act as a user)", got)
 	}
 }

@@ -14,6 +14,16 @@ import "github.com/gofiber/fiber/v3"
 //   - auth/oidc/backchannel              — IdP server-to-server logout,
 //     self-authenticated by its own
 //     signed logout_token
+//   - auth/device/start, token           — RFC 8628 device grant
+//     (api#374). A headless client has
+//     no session yet; both routes carry
+//     the short-lived device code it was
+//     handed at start. The two routes a
+//     PERSON uses (GET /auth/device and
+//     POST /auth/device/decide) are NOT
+//     here: approval must happen behind
+//     the session gate so login and MFA
+//     apply.
 //
 // NOT here on purpose: /auth/mfa/challenge and /auth/mfa/verify require
 // an established session (they read it from context and 401 without
@@ -33,6 +43,9 @@ var publicV1Paths = map[string]bool{
 	"/api/v1/auth/providers":           true,
 	"/api/v1/auth/sso/google/start":    true,
 	"/api/v1/auth/sso/google/callback": true,
+	// RFC 8628 device grant (api#374).
+	"/api/v1/auth/device/start": true,
+	"/api/v1/auth/device/token": true,
 }
 
 // sessionExemptPrefixes are the /api/v1 subtrees the session gate lets

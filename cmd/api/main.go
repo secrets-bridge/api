@@ -1076,6 +1076,50 @@ func newApp(cfg Config, logger *slog.Logger, pool *storage.Pool, rdb *runtime.Cl
 	v1.Get("/users/me/identities", ssoSignInH.Identities)
 	v1.Delete("/users/me/identities/:type", requireMFA, ssoSignInH.Unlink)
 
+	// Device authorization grant (api#374, RFC 8628). A headless client
+	// such as the MCP server cannot complete the browser handshake that
+	// produces `sb_session`, and there is no user-level API token by
+	// design (api#191). This flow ends with such a client holding an
+	// ordinary session, so revocation, logout and expiry keep working.
+	//
+	// start and token are public (see publicV1Paths in routes.go) and
+	// carry the device code as their credential. The two routes a
+	// person uses stay behind the session gate, so approval happens
+	// where login and MFA already apply.
+	deviceAuthPolicy := services.DefaultDeviceAuthPolicy()
+	if cfg.PublicURL != "" {
+		deviceAuthPolicy.VerificationURI = strings.TrimRight(cfg.PublicURL, "/") + "/device"
+	}
+	deviceAuthSvc := services.NewDeviceAuthService(
+		storage.NewDeviceAuthorizations(pool),
+		sessionSvc,
+		auditRepo,
+	).WithPolicy(deviceAuthPolicy).WithLimiter(rdb)
+	deviceAuthH := handlers.NewDeviceAuth(deviceAuthSvc)
+	// The per-IP limits here sit in front of the per-account limit the
+	// service applies to code lookup. Token polling is allowed a higher
+	// ceiling because a well-behaved client polls on an interval the
+	// server itself dictates.
+	v1.Post("/auth/device/start",
+		middleware.RateLimit(rdb, logger, middleware.RateLimitConfig{
+			Name: "auth:device:start", Bucket: middleware.ByIP(),
+			Limit: 20, Window: 60 * time.Second,
+		}),
+		deviceAuthH.Start,
+	)
+	v1.Post("/auth/device/token",
+		middleware.RateLimit(rdb, logger, middleware.RateLimitConfig{
+			Name: "auth:device:token", Bucket: middleware.ByIP(),
+			Limit: 120, Window: 60 * time.Second,
+		}),
+		deviceAuthH.Token,
+	)
+	v1.Get("/auth/device", deviceAuthH.Lookup)
+	// Granting a headless client access to act as you is a Tier-2
+	// action: it hands over a credential that outlives the browser
+	// tab, so it needs fresh MFA the same way a reveal does.
+	v1.Post("/auth/device/decide", requireMFA, deviceAuthH.Decide)
+
 	// Pre-launch triage (item 2): direct-reveal auto-approves and enqueues
 	// a read of a live value, so the SUBMIT is itself a Tier-2 action and
 	// now requires fresh MFA, not just the value pickup downstream.
