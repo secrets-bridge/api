@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/secrets-bridge/api/internal/auth"
 	"github.com/secrets-bridge/api/internal/services"
 	"github.com/secrets-bridge/api/pkg/runtime"
 	"github.com/secrets-bridge/api/pkg/storage"
@@ -465,5 +466,69 @@ func TestDeviceAuth_LookupIsRateLimitedPerAccount(t *testing.T) {
 	}
 	if _, err := svc.Lookup(ctx, owner.ID, "BCDF-GHJK"); !errors.Is(err, services.ErrDeviceAuthTooManyAttempts) {
 		t.Fatalf("fourth attempt err = %v, want ErrDeviceAuthTooManyAttempts", err)
+	}
+}
+
+// api#375: a client may ask for less than the device-session ceiling
+// but never more. What Start persists is what the approval page shows
+// the person, so it has to be truthful about the most this session
+// could ever do.
+func TestDeviceAuth_RequestedScopeIsClampedToTheCeiling(t *testing.T) {
+	svc, _, _, owner := bootstrapDeviceAuth(t)
+	ctx := t.Context()
+
+	cases := []struct {
+		name  string
+		asked []string
+		want  []string
+	}{
+		{
+			name:  "an over-ask is clamped to the permitted subset",
+			asked: []string{"secret.list", "secret.approve", "role.edit", "agent.mint"},
+			want:  []string{"secret.list"},
+		},
+		{
+			name:  "asking for less than the ceiling is honoured",
+			asked: []string{"audit.read"},
+			want:  []string{"audit.read"},
+		},
+		{
+			name:  "an ask made entirely of denied permissions records no scope",
+			asked: []string{"secret.approve", "policy.edit"},
+			want:  nil,
+		},
+		{
+			name:  "no ask records no scope",
+			asked: nil,
+			want:  nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			started, err := svc.Start(ctx, "mcp-server", tc.asked)
+			if err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			row, err := svc.Lookup(ctx, owner.ID, started.UserCode)
+			if err != nil {
+				t.Fatalf("Lookup: %v", err)
+			}
+			if len(row.RequestedScope) != len(tc.want) {
+				t.Fatalf("stored scope = %v, want %v", row.RequestedScope, tc.want)
+			}
+			for i := range tc.want {
+				if row.RequestedScope[i] != tc.want[i] {
+					t.Fatalf("stored scope = %v, want %v", row.RequestedScope, tc.want)
+				}
+			}
+			// Whatever survived must be on the ceiling. This is the
+			// invariant the clamp exists to hold.
+			for _, p := range row.RequestedScope {
+				if !auth.PermittedForDeviceSession(auth.Permission(p)) {
+					t.Errorf("stored scope contains %q, which is off the device ceiling", p)
+				}
+			}
+		})
 	}
 }
